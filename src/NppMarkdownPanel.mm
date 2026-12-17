@@ -26,9 +26,18 @@
 // ═══════════════════════════════════════════════════════════════════════════
 
 static const char *PLUGIN_NAME = "Markdown Panel";
-static const int NB_FUNC = 11;
+static const int NB_FUNC = 14;
 static FuncItem funcItem[NB_FUNC];
 static NppData nppData;
+
+// Menu indices that are referenced from code (checkmarks, panel-restore
+// metadata). Keep in step with the addItem() sequence in setInfo().
+enum {
+    kCmdTogglePanel      = 0,
+    kCmdToggleOutline    = 1,
+    kCmdSyncCaret        = 3,
+    kCmdSyncFirstVisible = 4,
+};
 
 static const int RENDER_DEBOUNCE_MS = 400;
 
@@ -105,17 +114,24 @@ static std::string sFullTemplate; // HTML template with inlined JS/CSS
 static std::map<std::string, intptr_t> sScrollMemory;
 static intptr_t sRestoreScrollLine = -1;
 
+// Session-scoped outline (TOC) visibility — not persisted, Windows-plugin
+// parity. Re-applied to the page after every render via window._nmpOutlineShown.
+static bool sOutlineShown = false;
+
 // Forward declarations
 static void togglePanel();
+static void toggleOutlineCmd();
 static void syncWithCaretCmd();
 static void syncWithFirstVisibleLineCmd();
 static void showSettingsCmd();
 static void showHelpCmd();
 static void showAboutCmd();
 static void exportToHtmlCmd();
+static void copyFormattedDocumentCmd();
 static void renderMarkdownDirect();
 static void renderMarkdownDeferred();
 static std::string getEditorText();
+static std::string getEditorSelectionText();
 // Preview → editor bridge (WKScriptMessageHandler callbacks)
 static void applyPreviewScrollToEditor(intptr_t docLine);
 static void locateWordFromPreview(NSString *word, intptr_t startLine,
@@ -412,6 +428,19 @@ static void buildTemplate() {
 .footnotes { font-size: 85%; color: var(--color-blockquote); border-top: 1px solid var(--color-heading-border); margin-top: 24px; padding-top: 8px; }
 li > input[type="checkbox"] { cursor: pointer; }
 li:has(> input[type="checkbox"]) { list-style: none; margin-left: -1.4em; }
+/* Document outline (TOC) — fixed right-side panel, toggled from the menu. */
+#nmp-outline { position: fixed; top: 0; right: 0; bottom: 0; width: 230px; overflow-y: auto;
+  background: var(--color-bg); border-left: 1px solid var(--color-border);
+  padding: 8px 0; z-index: 50; display: none; }
+#nmp-outline.shown { display: block; }
+#nmp-outline a { display: block; padding: 3px 12px 3px 10px; color: var(--color-fg);
+  text-decoration: none; font-size: 12px; line-height: 1.5;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#nmp-outline a:hover { background: var(--color-code-bg); color: var(--color-link); text-decoration: none; }
+#nmp-outline .nmp-outline-empty { padding: 3px 12px; color: var(--color-blockquote); font-size: 12px; font-style: italic; }
+body.nmp-outline-shown { margin-left: 8px; margin-right: 242px; }
+@media print { #nmp-outline { display: none !important; }
+  body.nmp-outline-shown { margin-left: auto; margin-right: auto; } }
 </style>
 )CSS2";
 
@@ -565,7 +594,14 @@ function renderMarkdown(md) {
   if (window.DOMPurify) {
     html = DOMPurify.sanitize(html, {
       ALLOWED_URI_REGEXP:
-        /^(?:(?:https?|mailto|tel|file):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i
+        /^(?:(?:https?|mailto|tel|file):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i,
+      // KaTeX embeds the TeX source as <semantics><annotation encoding=
+      // "application/x-tex"> inside its hidden MathML — DOMPurify's default
+      // MathML profile drops these two (keeping their text, which then
+      // duplicates in text extraction). Both are inert semantic containers;
+      // the DOCX exporter reads the TeX source from the annotation.
+      ADD_TAGS: ['annotation', 'semantics'],
+      ADD_ATTR: ['encoding']
     });
     document.getElementById('content').innerHTML = html;
   } else {
@@ -577,6 +613,10 @@ function renderMarkdown(md) {
   // ALREADY-SANITIZED DOM, and only move/insert nodes from a fixed set.
   _transformAlerts();
   _wireTaskCheckboxes();
+
+  // Document outline (TOC): rebuild from the fresh DOM, re-apply visibility.
+  _buildOutline();
+  nmpSetOutline(!!window._nmpOutlineShown);
 
   // Cache-bust local images. WebKit's memory cache serves file:// images
   // by URL for the lifetime of the web process, so an image edited on disk
@@ -675,6 +715,52 @@ function _wireTaskCheckboxes() {
                                          checked: !!box.checked });
     });
   });
+}
+
+// ─────────────────── Document outline (TOC) ───────────────────
+// Fixed right-side list of the document's headings (h1-h6 inside #content,
+// which already carry block-N ids from the scroll-sync post-process).
+// Rebuilt on every render; visibility is session state owned by native code
+// (window._nmpOutlineShown), toggled from the "Toggle Outline" menu item.
+function _buildOutline() {
+  var ol = document.getElementById('nmp-outline');
+  if (!ol) {
+    ol = document.createElement('div');
+    ol.id = 'nmp-outline';
+    document.body.appendChild(ol);
+  }
+  ol.textContent = '';
+  var hs = document.querySelectorAll(
+    '#content h1, #content h2, #content h3, #content h4, #content h5, #content h6');
+  if (!hs.length) {
+    var empty = document.createElement('div');
+    empty.className = 'nmp-outline-empty';
+    empty.textContent = 'No headings';
+    ol.appendChild(empty);
+    return;
+  }
+  hs.forEach(function(h) {
+    var a = document.createElement('a');
+    a.textContent = h.textContent;
+    a.title = h.textContent;
+    a.href = '#' + (h.id || '');
+    a.style.paddingLeft = (10 + (parseInt(h.tagName.slice(1), 10) - 1) * 12) + 'px';
+    a.addEventListener('click', function(e) {
+      // Instant (non-smooth) jump: it emits a single scroll event inside the
+      // user-input window, so the normal preview-scroll reporting applies —
+      // scroll memory updates and reverse sync (when enabled) follows.
+      e.preventDefault();
+      window.scrollTo(0, Math.max(0, h.offsetTop - 8));
+    });
+    ol.appendChild(a);
+  });
+}
+
+function nmpSetOutline(show) {
+  window._nmpOutlineShown = !!show;
+  var ol = document.getElementById('nmp-outline');
+  if (ol) ol.classList.toggle('shown', !!show);
+  document.body.classList.toggle('nmp-outline-shown', !!show);
 }
 
 // ───────────────────── In-document search ─────────────────────
@@ -1913,7 +1999,7 @@ static NSPanel *ensureFloatingPanel() {
                    usingBlock:^(NSNotification *note) {
                        sPanelVisible = false;
                        nppData._sendMessage(nppData._nppHandle, NPPM_SETMENUITEMCHECK,
-                                            (uintptr_t)funcItem[0]._cmdID, 0);
+                                            (uintptr_t)funcItem[kCmdTogglePanel]._cmdID, 0);
                    }];
 
         // Install sContentView to fill the NSPanel's content area.
@@ -2030,6 +2116,22 @@ static std::string getEditorText() {
     return buf;
 }
 
+// Current editor selection as UTF-8, or "" when there is none. Used by the
+// export/copy commands: a non-empty selection means "export just this part"
+// (Windows Markdown_with_Mermaid parity). Scintilla 5.x SCI_GETSELTEXT(0,0)
+// returns the byte length WITHOUT the NUL but still writes one after the text.
+static std::string getEditorSelectionText() {
+    NppHandle h = getCurScintilla();
+    if (!h) return "";
+    intptr_t len = sci(h, SCI_GETSELTEXT, 0, 0);
+    if (len <= 0 || len > 5 * 1024 * 1024) return "";
+    std::string buf((size_t)len + 1, '\0');
+    sci(h, SCI_GETSELTEXT, 0, (intptr_t)buf.data());
+    buf.resize((size_t)len);
+    while (!buf.empty() && buf.back() == '\0') buf.pop_back();  // older-API slack
+    return buf;
+}
+
 static void renderMarkdownDirect() {
     if (sExporting) return;   // paused during a silent export (which renders manually)
     if (!sPanelVisible || !sWebView) return;
@@ -2042,6 +2144,7 @@ static void renderMarkdownDirect() {
         [sWebView evaluateJavaScript:
             @"document.getElementById('content').innerHTML = "
             "'<p style=\"color:#888;font-style:italic;\">Current file is not a Markdown file.</p>';"
+            "if (typeof _buildOutline === 'function') _buildOutline();"
             completionHandler:nil];
         return;
     }
@@ -2086,8 +2189,9 @@ static void renderMarkdownDirect() {
         // Remove leading [ and trailing ]
         NSString *jsonEscaped = [jsonArray substringWithRange:NSMakeRange(1, jsonArray.length - 2)];
 
-        NSString *js = [NSString stringWithFormat:@"window._imgGen=%ld; renderMarkdown(%@);",
-                                                  sImageGeneration, jsonEscaped];
+        NSString *js = [NSString stringWithFormat:
+            @"window._imgGen=%ld; window._nmpOutlineShown=%d; renderMarkdown(%@);",
+            sImageGeneration, sOutlineShown ? 1 : 0, jsonEscaped];
         [sWebView evaluateJavaScript:js completionHandler:^(id r, NSError *e) {
             (void)r; (void)e;
             // Buffer switch with a remembered position: re-apply it now that
@@ -2334,7 +2438,7 @@ static void togglePanel() {
     BOOL targetShown    = !currentlyShown;
 
     sPanelVisible = targetShown;
-    npp(NPPM_SETMENUITEMCHECK, (uintptr_t)funcItem[0]._cmdID, targetShown ? 1 : 0);
+    npp(NPPM_SETMENUITEMCHECK, (uintptr_t)funcItem[kCmdTogglePanel]._cmdID, targetShown ? 1 : 0);
 
     if (targetShown) {
         if (g_panelHandle > 0) {
@@ -2362,6 +2466,26 @@ static void togglePanel() {
     }
 }
 
+// Toggle the in-preview document outline (TOC). Shows the panel first when it
+// isn't visible — toggling an outline nobody can see would be a silent no-op.
+// Session state only (Windows-plugin parity): every render re-applies it via
+// the window._nmpOutlineShown seed in renderMarkdownDirect().
+static void toggleOutlineCmd() {
+    sOutlineShown = !sOutlineShown;
+    npp(NPPM_SETMENUITEMCHECK, (uintptr_t)funcItem[kCmdToggleOutline]._cmdID,
+        sOutlineShown ? 1 : 0);
+    if (sOutlineShown && !sPanelVisible) {
+        togglePanel();          // the render path applies the outline state
+        return;
+    }
+    if (sWebView && sWebViewReady) {
+        NSString *js = [NSString stringWithFormat:
+            @"if (typeof nmpSetOutline === 'function') nmpSetOutline(%d);",
+            sOutlineShown ? 1 : 0];
+        [sWebView evaluateJavaScript:js completionHandler:nil];
+    }
+}
+
 // The two sync modes are independent — click-to-caret AND wheel-to-
 // viewport can both be on simultaneously. Earlier versions made
 // them mutually exclusive, which left users in one of two broken
@@ -2371,7 +2495,7 @@ static void togglePanel() {
 // leaves the other alone.
 static void syncWithCaretCmd() {
     sSettings.syncWithCaret = !sSettings.syncWithCaret;
-    npp(NPPM_SETMENUITEMCHECK, (uintptr_t)funcItem[2]._cmdID, sSettings.syncWithCaret ? 1 : 0);
+    npp(NPPM_SETMENUITEMCHECK, (uintptr_t)funcItem[kCmdSyncCaret]._cmdID, sSettings.syncWithCaret ? 1 : 0);
     saveSettings();
     sLastCaretLine        = -1;
     sLastFirstVisibleLine = -1;
@@ -2380,7 +2504,7 @@ static void syncWithCaretCmd() {
 
 static void syncWithFirstVisibleLineCmd() {
     sSettings.syncWithFirstVisibleLine = !sSettings.syncWithFirstVisibleLine;
-    npp(NPPM_SETMENUITEMCHECK, (uintptr_t)funcItem[3]._cmdID, sSettings.syncWithFirstVisibleLine ? 1 : 0);
+    npp(NPPM_SETMENUITEMCHECK, (uintptr_t)funcItem[kCmdSyncFirstVisible]._cmdID, sSettings.syncWithFirstVisibleLine ? 1 : 0);
     saveSettings();
     sLastCaretLine        = -1;
     sLastFirstVisibleLine = -1;
@@ -2602,7 +2726,7 @@ static NSString *const kExportSettleJS =
 // live preview DOM is never mutated. Async (fetch) → callAsyncJavaScript.
 static NSString *const kExportInlineHtmlJS =
     @"const clone = document.documentElement.cloneNode(true);"
-     "clone.querySelectorAll('script').forEach(s => s.remove());"
+     "clone.querySelectorAll('script, #nmp-outline').forEach(s => s.remove());"
      "const imgs = Array.from(clone.querySelectorAll('img'));"
      "for (const img of imgs) { try {"
      "  const s = img.getAttribute('src');"
@@ -2611,23 +2735,29 @@ static NSString *const kExportInlineHtmlJS =
      "    const resp = await fetch(abs); const blob = await resp.blob();"
      "    const durl = await new Promise((res, rej) => { const fr = new FileReader();"
      "      fr.onloadend = () => res(fr.result); fr.onerror = rej; fr.readAsDataURL(blob); });"
-     "    img.setAttribute('src', durl);"
+     // file: fetches often come back untyped (application/octet-stream) and
+     // strict consumers won't sniff — retype from the URL's extension.
+     "    let fixed = durl;"
+     "    const mm = typeof durl === 'string' ? durl.match(/^data:([^;,]*)/) : null;"
+     "    if (mm && !/^image\\//i.test(mm[1])) {"
+     "      const ext = (abs.split(/[?#]/)[0].split('.').pop() || '').toLowerCase();"
+     "      const mime = ({png:'image/png',jpg:'image/jpeg',jpeg:'image/jpeg',gif:'image/gif',"
+     "        webp:'image/webp',svg:'image/svg+xml',bmp:'image/bmp',tiff:'image/tiff',"
+     "        heic:'image/heic'})[ext] || 'image/png';"
+     "      fixed = durl.replace(/^data:[^;,]*/, 'data:' + mime);"
+     "    }"
+     "    img.setAttribute('src', fixed);"
      "  }"
      "} catch (e) {} }"
      "return '<!DOCTYPE html>\\n' + clone.outerHTML;";
 
-// Render the CURRENT editor buffer into sWebView and wait (bounded) until the
-// markdown + any async diagrams have settled. A fresh template load must already
-// be in flight (the caller called togglePanel/loadTemplateIntoWebView).
-static bool exportRenderCurrentAndSettle() {
+// Render `text` (already selection-resolved and mmd-wrapped by the caller)
+// into the export WebView and wait (bounded) until the markdown + any async
+// diagrams have settled. A fresh template load must already be in flight
+// (the caller called loadTemplateIntoExportWebView).
+static bool exportRenderAndSettle(const std::string &text) {
     if (!sExportWebView) return false;
     if (!pumpUntil(15.0, ^bool{ return sExportNavDone; })) return false;   // template loaded
-
-    std::string text = getEditorText();
-    std::string ext = getCurrentExtension();
-    if (!ext.empty() && ext[0] == '.') ext = ext.substr(1);
-    for (auto &c : ext) c = (char)tolower((unsigned char)c);
-    if (ext == "mmd") text = "```mermaid\n" + text + "\n```\n";   // standalone diagram file
 
     NSString *nsText = [NSString stringWithUTF8String:text.c_str()] ?: @"";
     NSData *jd = [NSJSONSerialization dataWithJSONObject:@[nsText] options:0 error:nil];
@@ -2723,8 +2853,84 @@ static bool exportCapturePdf(NSURL *destURL) {
     return writePaginatedPdf(sExportWebView, sExportWindow, destURL);
 }
 
+// Inject a resource script into the export WebView via evaluateJavaScript —
+// native-evaluated JS is exempt from the page CSP, so the (large) export-only
+// libraries never have to live in the preview template. The trailing ";0;"
+// pins the script's completion value to a trivially-serializable result
+// (docx.iife.js otherwise ends in an assignment of its whole exports object,
+// which WebKit would try to marshal back).
+static bool exportInjectScript(const std::string &filename) {
+    std::string js = readFileToString(sResourcesDir + "/" + filename);
+    if (js.empty()) {
+        NSLog(@"[MarkdownPanel] Missing resource: %s", filename.c_str());
+        return false;
+    }
+    js += "\n;0;";
+    NSString *nsJs = [[NSString alloc] initWithBytes:js.data() length:js.size()
+                                            encoding:NSUTF8StringEncoding];
+    if (!nsJs) return false;
+    __block bool done = false, ok = false;
+    [sExportWebView evaluateJavaScript:nsJs completionHandler:^(id r, NSError *e) {
+        (void)r;
+        ok = (e == nil);
+        if (e) NSLog(@"[MarkdownPanel] Inject %s failed: %@", filename.c_str(), e);
+        done = true;
+    }];
+    pumpUntil(20.0, ^bool{ return done; });
+    return ok;
+}
+
+// Capture the rendered export view as DOCX via docx.iife.js (docx 9.12.0, MIT)
+// + the nmp-docx.js DOM adapter, both injected on demand. The adapter returns
+// { data: <data:…;base64,…>, missing: n } through callAsyncJavaScript — the
+// same channel the HTML capture uses, so no chunking is needed.
+static bool exportCaptureDocx(NSURL *destURL) {
+    if (!exportInjectScript("docx.iife.js")) return false;
+    if (!exportInjectScript("nmp-docx.js"))  return false;
+
+    NSString *title = [[destURL lastPathComponent] stringByDeletingPathExtension];
+    if (!title.length) title = @"Markdown document";
+    __block bool done = false, ok = false;
+    if (@available(macOS 11.0, *)) {
+        [sExportWebView callAsyncJavaScript:@"return await window.nmpBuildDocx({ title: docTitle });"
+                                  arguments:@{ @"docTitle": title }
+                                    inFrame:nil
+                             inContentWorld:WKContentWorld.pageWorld
+                          completionHandler:^(id result, NSError *error) {
+            NSDictionary *dict = [result isKindOfClass:[NSDictionary class]]
+                                     ? (NSDictionary *)result : nil;
+            NSString *dataUrl = [dict[@"data"] isKindOfClass:[NSString class]] ? dict[@"data"] : nil;
+            NSRange comma = dataUrl ? [dataUrl rangeOfString:@","] : NSMakeRange(NSNotFound, 0);
+            if (comma.location != NSNotFound) {
+                NSData *bytes = [[NSData alloc]
+                    initWithBase64EncodedString:[dataUrl substringFromIndex:comma.location + 1]
+                                        options:NSDataBase64DecodingIgnoreUnknownCharacters];
+                if (bytes.length) {
+                    NSError *werr = nil;
+                    ok = [bytes writeToURL:destURL options:NSDataWritingAtomic error:&werr];
+                    if (!ok) NSLog(@"[MarkdownPanel] DOCX write failed: %@", werr);
+                    NSNumber *missing = [dict[@"missing"] isKindOfClass:[NSNumber class]]
+                                            ? dict[@"missing"] : nil;
+                    if (ok && missing.intValue > 0)
+                        NSLog(@"[MarkdownPanel] DOCX export: %d image(s) could not be embedded.",
+                              missing.intValue);
+                }
+            }
+            if (!ok && error) NSLog(@"[MarkdownPanel] DOCX build failed: %@", error);
+            done = true;
+        }];
+    } else { done = true; }
+    pumpUntil(90.0, ^bool{ return done; });
+    return ok;
+}
+
+enum class NmpExportFormat { Html, Pdf, Docx };
+
 // Menu/macro entry point: export the current file next to the source, silently.
-static void exportCurrentFile(bool wantPDF) {
+// A non-empty editor selection exports just that part (Windows
+// Markdown_with_Mermaid parity) — into "<stem>-selection.<ext>" so a stray
+// selection can never silently replace a full-document export.
+static void exportCurrentFile(NmpExportFormat format) {
     if (sExporting) return;   // never re-enter (nested run-loop pumps)
     @autoreleasepool {
         std::string fp = getCurrentFilePath();
@@ -2734,17 +2940,28 @@ static void exportCurrentFile(bool wantPDF) {
             } else {
                 NSAlert *a = [[NSAlert alloc] init];
                 a.messageText = @"Export skipped";
-                a.informativeText = @"Save the file before exporting it to HTML or PDF.";
+                a.informativeText = @"Save the file before exporting it.";
                 [a addButtonWithTitle:@"OK"];
                 [a runModal];
             }
             return;
         }
 
+        std::string sel  = getEditorSelectionText();
+        bool selActive   = !sel.empty();
+        std::string text = selActive ? sel : getEditorText();
+
+        std::string ext = getCurrentExtension();
+        if (!ext.empty() && ext[0] == '.') ext = ext.substr(1);
+        for (auto &c : ext) c = (char)tolower((unsigned char)c);
+        if (ext == "mmd") text = "```mermaid\n" + text + "\n```\n";   // standalone diagram file
+
         NSString *src  = [NSString stringWithUTF8String:fp.c_str()];
         NSString *stem = [src stringByDeletingPathExtension];
-        NSURL *destURL = [NSURL fileURLWithPath:
-            [stem stringByAppendingPathExtension:(wantPDF ? @"pdf" : @"html")]];
+        if (selActive) stem = [stem stringByAppendingString:@"-selection"];
+        NSString *extOut = (format == NmpExportFormat::Pdf)  ? @"pdf"
+                         : (format == NmpExportFormat::Docx) ? @"docx" : @"html";
+        NSURL *destURL = [NSURL fileURLWithPath:[stem stringByAppendingPathExtension:extOut]];
 
         if (sFullTemplate.empty()) buildTemplate();
         if (sFullTemplate.empty()) {   // resources missing → nothing to render
@@ -2754,21 +2971,99 @@ static void exportCurrentFile(bool wantPDF) {
 
         sExporting = true;
         ensureExportWebView();               // hidden off-screen host window (created once)
+        // DOCX bakes concrete colors into the document — force the light
+        // appearance for that render so a dark system theme can't freeze
+        // dark-palette code colors into a white Word page. HTML/PDF keep
+        // their existing appearance behavior.
+        if (format == NmpExportFormat::Docx)
+            sExportWebView.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
         loadTemplateIntoExportWebView();     // panel-independent render
 
         bool ok = false;
-        if (exportRenderCurrentAndSettle())
-            ok = wantPDF ? exportCapturePdf(destURL) : exportCaptureHtml(destURL);
+        if (exportRenderAndSettle(text)) {
+            switch (format) {
+                case NmpExportFormat::Html: ok = exportCaptureHtml(destURL); break;
+                case NmpExportFormat::Pdf:  ok = exportCapturePdf(destURL);  break;
+                case NmpExportFormat::Docx: ok = exportCaptureDocx(destURL); break;
+            }
+        }
+        if (format == NmpExportFormat::Docx) sExportWebView.appearance = nil;
 
         sExporting = false;
 
-        NSLog(@"[MarkdownPanel] Export %@ → %@ : %@", wantPDF ? @"PDF" : @"HTML",
-              destURL.path, ok ? @"OK" : @"FAILED");
+        NSLog(@"[MarkdownPanel] Export %@%@ → %@ : %@", extOut.uppercaseString,
+              selActive ? @" (selection)" : @"", destURL.path, ok ? @"OK" : @"FAILED");
     }
 }
 
-static void exportCurrentToHtmlCmd() { exportCurrentFile(false); }
-static void exportCurrentToPdfCmd()  { exportCurrentFile(true);  }
+static void exportCurrentToHtmlCmd() { exportCurrentFile(NmpExportFormat::Html); }
+static void exportCurrentToPdfCmd()  { exportCurrentFile(NmpExportFormat::Pdf);  }
+static void exportCurrentToDocxCmd() { exportCurrentFile(NmpExportFormat::Docx); }
+
+// "Copy Formatted Document": render fresh in the hidden export WebView
+// (selection-aware exactly like the exports), snapshot the DOM with inline
+// computed styles + embedded local images + rasterized diagrams (nmp-copy.js),
+// and put HTML + plain-text flavors on the general pasteboard.
+static void copyFormattedDocumentCmd() {
+    if (sExporting) return;
+    @autoreleasepool {
+        std::string sel  = getEditorSelectionText();
+        bool selActive   = !sel.empty();
+        std::string text = selActive ? sel : getEditorText();
+        if (text.empty()) return;
+
+        std::string ext = getCurrentExtension();
+        if (!ext.empty() && ext[0] == '.') ext = ext.substr(1);
+        for (auto &c : ext) c = (char)tolower((unsigned char)c);
+        if (ext == "mmd") text = "```mermaid\n" + text + "\n```\n";
+
+        if (sFullTemplate.empty()) buildTemplate();
+        if (sFullTemplate.empty()) return;
+
+        sExporting = true;
+        ensureExportWebView();
+        // The snapshot freezes computed styles — force the LIGHT palette so a
+        // dark system theme can't freeze dark colors into pasted documents.
+        sExportWebView.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+        loadTemplateIntoExportWebView();
+
+        bool ok = false;
+        if (exportRenderAndSettle(text) && exportInjectScript("nmp-copy.js")) {
+            __block bool done = false;
+            __block NSString *html = nil, *plain = nil;
+            if (@available(macOS 11.0, *)) {
+                [sExportWebView callAsyncJavaScript:@"return await window.nmpFormattedCopy();"
+                                          arguments:nil
+                                            inFrame:nil
+                                     inContentWorld:WKContentWorld.pageWorld
+                                  completionHandler:^(id result, NSError *error) {
+                    NSDictionary *dict = [result isKindOfClass:[NSDictionary class]]
+                                             ? (NSDictionary *)result : nil;
+                    if ([dict[@"html"] isKindOfClass:[NSString class]]) html  = dict[@"html"];
+                    if ([dict[@"text"] isKindOfClass:[NSString class]]) plain = dict[@"text"];
+                    if (error) NSLog(@"[MarkdownPanel] Formatted copy failed: %@", error);
+                    done = true;
+                }];
+            } else { done = true; }
+            pumpUntil(60.0, ^bool{ return done; });
+            if (html.length) {
+                // Charset meta first: some readers (TextEdit's HTML importer)
+                // decode the flavor as Latin-1 without it, garbling non-ASCII.
+                NSString *flavored = [@"<meta charset=\"utf-8\">" stringByAppendingString:html];
+                NSPasteboard *pb = [NSPasteboard generalPasteboard];
+                [pb clearContents];
+                [pb declareTypes:@[NSPasteboardTypeHTML, NSPasteboardTypeString] owner:nil];
+                [pb setString:flavored forType:NSPasteboardTypeHTML];
+                [pb setString:(plain ?: @"") forType:NSPasteboardTypeString];
+                ok = true;
+            }
+        }
+        sExportWebView.appearance = nil;
+        sExporting = false;
+        NSLog(@"[MarkdownPanel] Copy formatted%@ : %@",
+              selActive ? @" (selection)" : @"", ok ? @"OK" : @"FAILED");
+    }
+}
 
 // Live controller for the Settings dialog: gates the theme radios on the
 // "Enable Squared flow diagrams" checkbox. Radio-group exclusivity is handled
@@ -2940,8 +3235,8 @@ static void showSettingsCmd() {
         sSettings.syncPreviewToEditor = syncPrevCheck.state == NSControlStateValueOn;
 
         // Update checkmarks
-        npp(NPPM_SETMENUITEMCHECK, (uintptr_t)funcItem[2]._cmdID, sSettings.syncWithCaret ? 1 : 0);
-        npp(NPPM_SETMENUITEMCHECK, (uintptr_t)funcItem[3]._cmdID, sSettings.syncWithFirstVisibleLine ? 1 : 0);
+        npp(NPPM_SETMENUITEMCHECK, (uintptr_t)funcItem[kCmdSyncCaret]._cmdID, sSettings.syncWithCaret ? 1 : 0);
+        npp(NPPM_SETMENUITEMCHECK, (uintptr_t)funcItem[kCmdSyncFirstVisible]._cmdID, sSettings.syncWithFirstVisibleLine ? 1 : 0);
 
         saveSettings();
         [dlg close];
@@ -2995,10 +3290,14 @@ static void showAboutCmd() {
             "- Relative image support\n"
             "- Dark mode support\n"
             "- Scroll synchronization (position kept per document)\n"
-            "- Export to HTML\n"
+            "- Document outline (TOC) panel\n"
+            "- Export to HTML, PDF and DOCX (selection-aware)\n"
+            "- Copy the rendered document as rich text\n"
             "- YAML frontmatter display\n"
             "- Mermaid diagram support (optional)\n\n"
-            "Rendering: marked.js + KaTeX + highlight.js in WKWebView\n\n"
+            "Rendering: marked.js + KaTeX + highlight.js in WKWebView\n"
+            "DOCX: docx.iife.js (MIT); outline/selection export/formatted copy\n"
+            "adapted from Markdown_with_Mermaid (MIT, Artyom Nikiforov)\n\n"
             "Original Windows plugin by Jens Wollgarten (GPLv2)\n"
             "macOS port using native WebKit rendering.";
         [alert addButtonWithTitle:@"OK"];
@@ -3031,22 +3330,24 @@ extern "C" NPP_EXPORT void setInfo(NppData data) {
         idx++;
     };
 
-    addItem("Toggle Markdown Panel",                togglePanel);        // 0
-    addSep();                                                             // 1
-    addItem("Synchronize with caret position",      syncWithCaretCmd);   // 2
-    addItem("Synchronize with first visible line",  syncWithFirstVisibleLineCmd); // 3
-    addSep();                                                             // 4
-    addItem("Export to HTML",                       exportCurrentToHtmlCmd); // 5
-    addItem("Export to PDF",                        exportCurrentToPdfCmd);  // 6
-    addSep();                                                             // 7
-    addItem("Settings",                             showSettingsCmd);     // 8
-    addItem("Help",                                 showHelpCmd);         // 9
-    addItem("About",                                showAboutCmd);        // 10
+    addItem("Toggle Markdown Panel",                togglePanel);        // 0 = kCmdTogglePanel
+    addItem("Toggle Outline",                       toggleOutlineCmd);   // 1 = kCmdToggleOutline
+    addSep();                                                             // 2
+    addItem("Synchronize with caret position",      syncWithCaretCmd);   // 3 = kCmdSyncCaret
+    addItem("Synchronize with first visible line",  syncWithFirstVisibleLineCmd); // 4 = kCmdSyncFirstVisible
+    addSep();                                                             // 5
+    addItem("Export to HTML",                       exportCurrentToHtmlCmd); // 6
+    addItem("Export to PDF",                        exportCurrentToPdfCmd);  // 7
+    addItem("Export to DOCX",                       exportCurrentToDocxCmd); // 8
+    addItem("Copy Formatted Document",              copyFormattedDocumentCmd); // 9
+    addSep();                                                             // 10
+    addItem("Settings",                             showSettingsCmd);     // 11
+    addItem("Help",                                 showHelpCmd);         // 12
+    addItem("About",                                showAboutCmd);        // 13
 
-    // Set initial checkmarks for sync modes (indices 2/3 unchanged by the
-    // export items inserted after the separator, so these stay correct).
-    funcItem[2]._init2Check = sSettings.syncWithCaret;
-    funcItem[3]._init2Check = sSettings.syncWithFirstVisibleLine;
+    // Initial checkmarks for the sync modes.
+    funcItem[kCmdSyncCaret]._init2Check        = sSettings.syncWithCaret;
+    funcItem[kCmdSyncFirstVisible]._init2Check = sSettings.syncWithFirstVisibleLine;
 }
 
 extern "C" NPP_EXPORT const char *getName() {
@@ -3063,7 +3364,7 @@ extern "C" NPP_EXPORT void beNotified(SCNotification *n) {
         case NPPN_TBMODIFICATION:
             // Register toolbar icon — host looks for toolbar.png in the plugin's directory
             nppData._sendMessage(nppData._nppHandle, NPPM_ADDTOOLBARICON_FORDARKMODE,
-                                 (uintptr_t)funcItem[0]._cmdID,
+                                 (uintptr_t)funcItem[kCmdTogglePanel]._cmdID,
                                  (intptr_t)"toolbar.png");
             break;
 
