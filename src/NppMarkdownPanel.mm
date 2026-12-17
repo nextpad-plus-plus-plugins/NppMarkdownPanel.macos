@@ -26,7 +26,7 @@
 // ═══════════════════════════════════════════════════════════════════════════
 
 static const char *PLUGIN_NAME = "Markdown Panel";
-static const int NB_FUNC = 14;
+static const int NB_FUNC = 15;
 static FuncItem funcItem[NB_FUNC];
 static NppData nppData;
 
@@ -35,8 +35,9 @@ static NppData nppData;
 enum {
     kCmdTogglePanel      = 0,
     kCmdToggleOutline    = 1,
-    kCmdSyncCaret        = 3,
-    kCmdSyncFirstVisible = 4,
+    kCmdEditInPreview    = 2,
+    kCmdSyncCaret        = 4,
+    kCmdSyncFirstVisible = 5,
 };
 
 static const int RENDER_DEBOUNCE_MS = 400;
@@ -58,6 +59,7 @@ struct MarkdownSettings {
     std::string squaredTheme = "boardroom";  // boardroom | linen | blueprint
     bool syncPreviewToEditor = false;        // reverse sync: scrolling the preview scrolls the editor
     bool enableMath = true;                  // KaTeX math ($..$ / $$..$$), tokenizer-level
+    bool editInPreview = false;              // type in the preview, edits land in the source (mdnotepad harvest)
 };
 
 static MarkdownSettings sSettings;
@@ -118,9 +120,21 @@ static intptr_t sRestoreScrollLine = -1;
 // parity. Re-applied to the page after every render via window._nmpOutlineShown.
 static bool sOutlineShown = false;
 
+// True while an edit made in the preview is being written into the editor —
+// the resulting SCN_MODIFIED must not schedule an echo re-render (the page
+// already shows the new text).
+static bool sApplyingPageEdit = false;
+
+// Scroll-sync trackers (documented in the scroll-sync section below; defined
+// here because the preview-edit write-back pre-updates them to stop
+// caret-move echoes).
+static intptr_t sLastCaretLine        = -1;
+static intptr_t sLastFirstVisibleLine = -1;
+
 // Forward declarations
 static void togglePanel();
 static void toggleOutlineCmd();
+static void editInPreviewCmd();
 static void syncWithCaretCmd();
 static void syncWithFirstVisibleLineCmd();
 static void showSettingsCmd();
@@ -428,6 +442,11 @@ static void buildTemplate() {
 .footnotes { font-size: 85%; color: var(--color-blockquote); border-top: 1px solid var(--color-heading-border); margin-top: 24px; padding-top: 8px; }
 li > input[type="checkbox"] { cursor: pointer; }
 li:has(> input[type="checkbox"]) { list-style: none; margin-left: -1.4em; }
+/* Edit in Preview: no focus ring on the editable root; the pending paragraph
+   (made by Enter, not yet in the source) keeps a normal line height. */
+#content[contenteditable="true"] { outline: none; }
+#content[contenteditable="true"]:focus { outline: none; }
+p.md-pending { min-height: 1em; }
 /* Document outline (TOC) — fixed right-side panel, toggled from the menu. */
 #nmp-outline { position: fixed; top: 0; right: 0; bottom: 0; width: 230px; overflow-y: auto;
   background: var(--color-bg); border-left: 1px solid var(--color-border);
@@ -481,6 +500,16 @@ body.nmp-outline-shown { margin-left: 8px; margin-right: 242px; }
             html += "<script>try{marked.use(markedFootnote());}"
                     "catch(e){console.error('[footnote]',e);}</script>\n";
         }
+        // Token capture for the scroll-sync blockMap + the edit engine.
+        // marked.parse() hands its final token array through this hook, so the
+        // page NEVER calls marked.lexer() itself: the footnote extension keeps
+        // per-document lexer state, and a standalone lexer call corrupts it —
+        // the NEXT parse then throws inside the footnoteRef tokenizer
+        // ("o.rawItems.filter"), which froze editing on any footnote document.
+        // Registered last so it sees the other extensions' processed tokens.
+        html += "<script>try{marked.use({hooks:{processAllTokens:function(t){"
+                "window.__nmpLastTokens=t;return t;}}});}"
+                "catch(e){console.error('[nmp-tokens]',e);}</script>\n";
 
         // The "squared" diagram engine, loaded as a file:// ES module from the plugin
         // resources (no network). The classic flag script runs synchronously; the
@@ -554,6 +583,11 @@ window.renderDiagrams = function() {
 // that might break across marked.js versions), then post-processes the HTML
 // to add block IDs for scroll sync and apply syntax highlighting.
 function renderMarkdown(md) {
+  // Edit-in-preview: defer the render during IME composition (replacing the
+  // DOM now would destroy the composition) and capture the caret so a
+  // native-driven re-render keeps the editing position.
+  if (window.nmpEdit && nmpEdit.beforeRender(md)) return;
+
   // Handle YAML frontmatter
   var content = md;
   var frontmatter = '';
@@ -576,6 +610,10 @@ function renderMarkdown(md) {
   }
 
   // Render with marked.js defaults (handles images, code, tables, etc.)
+  // The processAllTokens hook (registered at load) stashes the token array
+  // this parse used into window.__nmpLastTokens — blockMap and the edit
+  // engine consume it below instead of re-lexing (see the hook's comment).
+  window.__nmpLastTokens = null;
   html += marked.parse(content, {gfm: true, breaks: false});
 
   // Post-process: add sequential IDs to block elements for scroll sync
@@ -641,7 +679,11 @@ function renderMarkdown(md) {
   // validate that count just below — if they ever drift (raw <html>
   // tokens whose first tag isn't in the regex's allowlist, etc.) we
   // clear the map so scrollToLine() falls back to proportional math.
-  var newBlockMap = _buildBlockMap(md, content);
+  // Tokens captured from the parse above. NEVER call marked.lexer() here as
+  // a fallback — it corrupts the footnote extension's state (hook comment).
+  var _lexTokens = window.__nmpLastTokens;
+
+  var newBlockMap = _buildBlockMap(md, content, _lexTokens);
   var actualBlockCount = document.querySelectorAll('[id^="block-"]').length;
   if (newBlockMap.length === actualBlockCount && actualBlockCount > 0) {
     window._blockMap = newBlockMap;
@@ -672,6 +714,10 @@ function renderMarkdown(md) {
   if (window._searchQuery) {
     highlightMatches(window._searchQuery);
   }
+
+  // Edit-in-preview: rebuild the DOM↔source map for the fresh DOM and
+  // restore the caret (no-op while the feature is off).
+  if (window.nmpEdit) nmpEdit.afterRender(md, _lexTokens, content);
 }
 
 // ─────────────── GitHub alerts + task checkboxes ───────────────
@@ -790,7 +836,12 @@ function _clearHighlights() {
 function highlightMatches(query) {
   _clearHighlights();
   window._searchQuery = query || '';
-  if (!query) return 0;
+  if (!query) {
+    // Un-highlighting merged text nodes back — refresh the edit map's node
+    // references (they went stale when the <mark>s were inserted).
+    if (window.nmpEdit) nmpEdit.refreshNodes();
+    return 0;
+  }
 
   var re = new RegExp(_escRegex(query), 'gi');
   var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
@@ -851,6 +902,8 @@ function highlightMatches(query) {
     first.classList.add('current');
     first.scrollIntoView({block: 'center', inline: 'nearest'});
   }
+  // Highlighting split text nodes — refresh the edit map's node references.
+  if (window.nmpEdit) nmpEdit.refreshNodes();
   return count;
 }
 
@@ -887,7 +940,7 @@ window._blockMap = [];
 // whole point of this code.
 //
 // Returns [] if the lexer throws.
-function _buildBlockMap(md, content) {
+function _buildBlockMap(md, content, tokens) {
   var prefixLen = md.length - content.length;
   var contentStartLine = 0;
   if (prefixLen > 0) {
@@ -896,12 +949,7 @@ function _buildBlockMap(md, content) {
 
   var blockMap = [];
   var blockIdx = 0;
-  var tokens;
-  try {
-    tokens = marked.lexer(content);
-  } catch (e) {
-    return [];
-  }
+  if (!tokens) return [];
 
   // Token types whose top-level rendering produces a regex-matching tag.
   var BLOCK_TYPES = {
@@ -1007,6 +1055,9 @@ function _resolveBlockTargetY(lineNo, bm, maxScroll) {
 
 var _scrollTimer = null;
 function scrollToLine(lineNo) {
+  // While the user is typing in the preview, caret-sync scrolls from the
+  // editor (echoes of our own edits) must not move the page under them.
+  if (window.nmpEdit && nmpEdit.isEditing()) return;
   if (!window._totalLines || window._totalLines <= 1) return;
   // Cancel any pending scroll to avoid fighting fast caret movement.
   if (_scrollTimer) { clearTimeout(_scrollTimer); }
@@ -1121,6 +1172,9 @@ window.addEventListener('scroll', function() {
 // falls back from "same occurrence" to "first occurrence in the block".
 document.addEventListener('dblclick', function() {
   if (!_bridge) return;
+  // While editable, a double-click selects a word for editing (e.g. Cmd+B);
+  // jumping the editor selection around would fight that.
+  if (window.nmpEdit && nmpEdit.isActive()) return;
   var sel = window.getSelection();
   if (!sel || sel.isCollapsed || sel.rangeCount === 0) return;
   var word = sel.toString().trim();
@@ -1200,9 +1254,18 @@ if (typeof mermaid !== 'undefined') {
 </head>
 <body>
 <div id="content"><p style="color: #888; font-style: italic;">Markdown preview will appear here...</p></div>
-</body>
-</html>
 )HTML";
+
+        // Edit-in-preview engine (adapted from mdnotepad, MIT). Loaded after
+        // #content exists; inert until a render arrives with _nmpEditable=1.
+        std::string editJS = readFileToString(sResourcesDir + "/nmp-edit.js");
+        if (!editJS.empty()) {
+            html += "<script>\n" + editJS + "\n</script>\n";
+        } else if (sSettings.editInPreview) {
+            NSLog(@"[MarkdownPanel] ERROR: nmp-edit.js not found in %s — "
+                  @"Edit in Preview unavailable", sResourcesDir.c_str());
+        }
+        html += "</body>\n</html>\n";
 
         sFullTemplate = html;
     }
@@ -1247,6 +1310,7 @@ static void loadSettings() {
         if ((v = dict[@"supportFilesWithNoExt"])) sSettings.supportFilesWithNoExt = [v boolValue];
         if ((s = dict[@"supportedExtensions"])) sSettings.supportedExtensions = [s UTF8String];
         if ((v = dict[@"enableMermaid"])) sSettings.enableMermaid = [v boolValue];
+        if ((v = dict[@"editInPreview"])) sSettings.editInPreview = [v boolValue];
         if ((v = dict[@"enableSquared"])) sSettings.enableSquared = [v boolValue];
         if ((s = dict[@"squaredTheme"])) sSettings.squaredTheme = [s UTF8String];
         if ((v = dict[@"syncPreviewToEditor"])) sSettings.syncPreviewToEditor = [v boolValue];
@@ -1294,6 +1358,7 @@ static void saveSettings() {
             @"squaredTheme": @(sSettings.squaredTheme.c_str()),
             @"syncPreviewToEditor": @(sSettings.syncPreviewToEditor),
             @"enableMath": @(sSettings.enableMath),
+            @"editInPreview": @(sSettings.editInPreview),
         };
         NSData *data = [NSJSONSerialization dataWithJSONObject:dict
                                                       options:NSJSONWritingPrettyPrinted error:nil];
@@ -1746,12 +1811,83 @@ static void insertDroppedImage(NSString *dataURL) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Edit in Preview: the page posts the WHOLE new document after an edit made
+// in the preview (mdnotepad's design, MIT). Only the bytes that differ from
+// the editor's text are replaced, as one undo step, so the caret, folding,
+// bookmarks and the undo history of the rest stay as they are. The page has
+// already rendered the new text, so the resulting SCN_MODIFIED is suppressed
+// (sApplyingPageEdit) and sLastRenderedText is primed to match.
+// ─────────────────────────────────────────────────────────────────────────────
+static void applyPageEditFromPreview(NSString *nsText) {
+    if (!sSettings.editInPreview || !sPanelVisible) return;
+    if (!isSupportedExtension()) return;        // stale page state — never apply
+    NppHandle h = getCurScintilla();
+    if (!h) return;
+    if (sci(h, SCI_GETREADONLY)) {
+        // The page already shows the edit; put the editor's text back.
+        sLastRenderedText.clear();
+        renderMarkdownDeferred();
+        return;
+    }
+    intptr_t docLen = sci(h, SCI_GETLENGTH);
+    if (docLen > 5 * 1024 * 1024) return;       // render path never fed this doc to the page
+
+    std::string next([nsText UTF8String] ?: "");
+    if (next.size() > 8 * 1024 * 1024) return;
+    std::string current = getEditorText();
+
+    size_t limit = current.size() < next.size() ? current.size() : next.size();
+    size_t prefix = 0;
+    while (prefix < limit && current[prefix] == next[prefix]) ++prefix;
+    size_t suffix = 0;
+    while (suffix < limit - prefix &&
+           current[current.size() - 1 - suffix] == next[next.size() - 1 - suffix]) ++suffix;
+    // Documents are UTF-8 here — never split a multi-byte sequence.
+    auto continuation = [](const std::string &s, size_t i) {
+        return i < s.size() && ((unsigned char)s[i] & 0xC0) == 0x80;
+    };
+    while (prefix > 0 && (continuation(current, prefix) || continuation(next, prefix))) --prefix;
+    while (suffix > 0 && (continuation(current, current.size() - suffix) ||
+                          continuation(next, next.size() - suffix))) --suffix;
+
+    size_t removeEnd = current.size() - suffix;
+    size_t insertLength = next.size() - suffix - prefix;
+    if (prefix == removeEnd && insertLength == 0) return;
+
+    // The page already shows the new text: cancel any pending render and make
+    // the dedup check treat it as rendered.
+    if (sPendingRender) {
+        dispatch_block_cancel(sPendingRender);
+        sPendingRender = nil;
+    }
+    sApplyingPageEdit = true;
+    sci(h, SCI_BEGINUNDOACTION);
+    sci(h, SCI_SETTARGETRANGE, (uintptr_t)prefix, (intptr_t)removeEnd);
+    sci(h, SCI_REPLACETARGET, (uintptr_t)insertLength, (intptr_t)(next.data() + prefix));
+    sci(h, SCI_ENDUNDOACTION);
+    sci(h, SCI_GOTOPOS, (uintptr_t)(prefix + insertLength));  // show the edited place
+    sApplyingPageEdit = false;
+    sLastRenderedText = next;
+
+    // Pre-update the sync trackers with what the next SCN_UPDATEUI will see,
+    // so the caret move above is not echoed into the preview as a scroll.
+    intptr_t pos = sci(h, SCI_GETCURRENTPOS);
+    sLastCaretLine = sci(h, SCI_LINEFROMPOSITION, (uintptr_t)pos);
+    intptr_t fv = sci(h, SCI_GETFIRSTVISIBLELINE);
+    sLastFirstVisibleLine = sci(h, SCI_DOCLINEFROMVISIBLE, (uintptr_t)fv);
+    if (!sCurrentFilePath.empty()) sScrollMemory[sCurrentFilePath] = sLastCaretLine;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // JS → native bridge. The template posts to window.webkit.messageHandlers.
 // nppmd; WebKit delivers on the main thread. Message types:
 //   { type:'scroll',  line }                      — reverse scroll sync
 //   { type:'wordTap', word, startLine, endLine, occ } — double-click locate
 //   { type:'taskToggle', index, checked }         — checkbox write-back
 //   { type:'imageDrop', name, data }              — image drop/paste insert
+//   { type:'edit', text }                         — edit-in-preview write-back
+//   { type:'undo' } / { type:'redo' }             — forwarded from the preview
+//   { type:'editState', enabled, mapOk, reason }  — edit-map diagnostics (log)
 // ─────────────────────────────────────────────────────────────────────────────
 @interface _NMPScriptBridge : NSObject <WKScriptMessageHandler>
 @end
@@ -1791,6 +1927,20 @@ static void insertDroppedImage(NSString *dataURL) {
     } else if ([type isEqualToString:@"imageDrop"]) {
         NSString *data = [body[@"data"] isKindOfClass:[NSString class]] ? body[@"data"] : nil;
         if (data) insertDroppedImage(data);
+    } else if ([type isEqualToString:@"edit"]) {
+        NSString *text = [body[@"text"] isKindOfClass:[NSString class]] ? body[@"text"] : nil;
+        if (text) applyPageEditFromPreview(text);
+    } else if ([type isEqualToString:@"undo"] || [type isEqualToString:@"redo"]) {
+        if (sSettings.editInPreview && sPanelVisible) {
+            NppHandle h = getCurScintilla();
+            if (h) sci(h, [type isEqualToString:@"undo"] ? SCI_UNDO : SCI_REDO);
+            // SCN_MODIFIED re-renders (debounced); the page keeps its caret.
+        }
+    } else if ([type isEqualToString:@"editState"]) {
+        NSLog(@"[MarkdownPanel] Edit in Preview: enabled=%d mapOk=%d%s%@",
+              [body[@"enabled"] boolValue], [body[@"mapOk"] boolValue],
+              [body[@"mapOk"] boolValue] ? "" : " reason=",
+              [body[@"mapOk"] boolValue] ? @"" : (body[@"reason"] ?: @""));
     }
 }
 @end
@@ -2145,6 +2295,9 @@ static void renderMarkdownDirect() {
             @"document.getElementById('content').innerHTML = "
             "'<p style=\"color:#888;font-style:italic;\">Current file is not a Markdown file.</p>';"
             "if (typeof _buildOutline === 'function') _buildOutline();"
+            // The edit map (if any) now points at detached nodes — drop it.
+            "window._nmpEditable = 0;"
+            "if (window.nmpEdit) nmpEdit.afterRender('', null, '');"
             completionHandler:nil];
         return;
     }
@@ -2189,9 +2342,17 @@ static void renderMarkdownDirect() {
         // Remove leading [ and trailing ]
         NSString *jsonEscaped = [jsonArray substringWithRange:NSMakeRange(1, jsonArray.length - 2)];
 
+        // Edit-in-preview flags: .mmd files are rendered as one diagram (no
+        // text to map), so they stay read-only even with the setting on. The
+        // editor's EOL mode shapes line breaks typed in the preview.
+        int editable = (sSettings.editInPreview && ext != "mmd") ? 1 : 0;
+        int eolMode = 2; // SC_EOL_LF
+        if (NppHandle eh = getCurScintilla()) eolMode = (int)sci(eh, SCI_GETEOLMODE);
+
         NSString *js = [NSString stringWithFormat:
-            @"window._imgGen=%ld; window._nmpOutlineShown=%d; renderMarkdown(%@);",
-            sImageGeneration, sOutlineShown ? 1 : 0, jsonEscaped];
+            @"window._imgGen=%ld; window._nmpOutlineShown=%d; "
+            @"window._nmpEditable=%d; window._nmpEolMode=%d; renderMarkdown(%@);",
+            sImageGeneration, sOutlineShown ? 1 : 0, editable, eolMode, jsonEscaped];
         [sWebView evaluateJavaScript:js completionHandler:^(id r, NSError *e) {
             (void)r; (void)e;
             // Buffer switch with a remembered position: re-apply it now that
@@ -2235,8 +2396,8 @@ static void renderMarkdownDeferred() {
 // "caret" mode got no preview update on wheel-scroll. With both
 // modes independent, either trigger fires the sync as long as that
 // mode is enabled.
-static intptr_t sLastCaretLine        = -1;
-static intptr_t sLastFirstVisibleLine = -1;
+// (sLastCaretLine / sLastFirstVisibleLine are defined near the top of the
+// file — the preview-edit write-back needs them too.)
 static dispatch_block_t sPendingScroll = nil;
 
 static void syncScroll() {
@@ -2484,6 +2645,18 @@ static void toggleOutlineCmd() {
             sOutlineShown ? 1 : 0];
         [sWebView evaluateJavaScript:js completionHandler:nil];
     }
+}
+
+// Edit in Preview (mdnotepad harvest): persisted toggle, default off. The
+// re-render pushes the new _nmpEditable flag to the page, which turns the
+// contenteditable machinery on/off.
+static void editInPreviewCmd() {
+    sSettings.editInPreview = !sSettings.editInPreview;
+    saveSettings();
+    npp(NPPM_SETMENUITEMCHECK, (uintptr_t)funcItem[kCmdEditInPreview]._cmdID,
+        sSettings.editInPreview ? 1 : 0);
+    sLastRenderedText.clear();   // force the next render through the dedup gate
+    if (sPanelVisible) renderMarkdownDeferred();
 }
 
 // The two sync modes are independent — click-to-caret AND wheel-to-
@@ -3285,6 +3458,7 @@ static void showAboutCmd() {
             "- Math rendering with KaTeX ($…$, $$…$$)\n"
             "- GitHub alerts ([!NOTE], [!TIP], …) and footnotes\n"
             "- Clickable task checkboxes (updates the source)\n"
+            "- Edit in Preview: type in the preview, the source updates\n"
             "- Drop or paste images into the preview\n"
             "- Click local .md links to open them in the editor\n"
             "- Relative image support\n"
@@ -3297,7 +3471,8 @@ static void showAboutCmd() {
             "- Mermaid diagram support (optional)\n\n"
             "Rendering: marked.js + KaTeX + highlight.js in WKWebView\n"
             "DOCX: docx.iife.js (MIT); outline/selection export/formatted copy\n"
-            "adapted from Markdown_with_Mermaid (MIT, Artyom Nikiforov)\n\n"
+            "adapted from Markdown_with_Mermaid (MIT, Artyom Nikiforov);\n"
+            "Edit in Preview adapted from MD Notepad (MIT, aideakit)\n\n"
             "Original Windows plugin by Jens Wollgarten (GPLv2)\n"
             "macOS port using native WebKit rendering.";
         [alert addButtonWithTitle:@"OK"];
@@ -3332,20 +3507,22 @@ extern "C" NPP_EXPORT void setInfo(NppData data) {
 
     addItem("Toggle Markdown Panel",                togglePanel);        // 0 = kCmdTogglePanel
     addItem("Toggle Outline",                       toggleOutlineCmd);   // 1 = kCmdToggleOutline
-    addSep();                                                             // 2
-    addItem("Synchronize with caret position",      syncWithCaretCmd);   // 3 = kCmdSyncCaret
-    addItem("Synchronize with first visible line",  syncWithFirstVisibleLineCmd); // 4 = kCmdSyncFirstVisible
-    addSep();                                                             // 5
-    addItem("Export to HTML",                       exportCurrentToHtmlCmd); // 6
-    addItem("Export to PDF",                        exportCurrentToPdfCmd);  // 7
-    addItem("Export to DOCX",                       exportCurrentToDocxCmd); // 8
-    addItem("Copy Formatted Document",              copyFormattedDocumentCmd); // 9
-    addSep();                                                             // 10
-    addItem("Settings",                             showSettingsCmd);     // 11
-    addItem("Help",                                 showHelpCmd);         // 12
-    addItem("About",                                showAboutCmd);        // 13
+    addItem("Edit in Preview",                      editInPreviewCmd);   // 2 = kCmdEditInPreview
+    addSep();                                                             // 3
+    addItem("Synchronize with caret position",      syncWithCaretCmd);   // 4 = kCmdSyncCaret
+    addItem("Synchronize with first visible line",  syncWithFirstVisibleLineCmd); // 5 = kCmdSyncFirstVisible
+    addSep();                                                             // 6
+    addItem("Export to HTML",                       exportCurrentToHtmlCmd); // 7
+    addItem("Export to PDF",                        exportCurrentToPdfCmd);  // 8
+    addItem("Export to DOCX",                       exportCurrentToDocxCmd); // 9
+    addItem("Copy Formatted Document",              copyFormattedDocumentCmd); // 10
+    addSep();                                                             // 11
+    addItem("Settings",                             showSettingsCmd);     // 12
+    addItem("Help",                                 showHelpCmd);         // 13
+    addItem("About",                                showAboutCmd);        // 14
 
-    // Initial checkmarks for the sync modes.
+    // Initial checkmarks for the toggles.
+    funcItem[kCmdEditInPreview]._init2Check    = sSettings.editInPreview;
     funcItem[kCmdSyncCaret]._init2Check        = sSettings.syncWithCaret;
     funcItem[kCmdSyncFirstVisible]._init2Check = sSettings.syncWithFirstVisibleLine;
 }
@@ -3416,6 +3593,9 @@ extern "C" NPP_EXPORT void beNotified(SCNotification *n) {
             break;
 
         case SCN_MODIFIED:
+            // Edits that came FROM the preview are not echoed back to it —
+            // the page already renders the new text (mdnotepad's pattern).
+            if (sApplyingPageEdit) break;
             if (sPanelVisible && (n->modificationType & (SC_MOD_INSERTTEXT | SC_MOD_DELETETEXT))) {
                 renderMarkdownDeferred();
             }
