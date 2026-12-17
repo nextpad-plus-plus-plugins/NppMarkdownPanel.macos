@@ -11,11 +11,13 @@
 
 #include "NppPluginInterfaceMac.h"
 #include "Scintilla.h"
+#include "TaskScan.h"
 #import <Cocoa/Cocoa.h>
 #import <WebKit/WebKit.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <string>
 #include <cstring>
+#include <map>
 #include <dlfcn.h>
 #include <dispatch/dispatch.h>
 
@@ -46,6 +48,7 @@ struct MarkdownSettings {
     bool enableSquared = false;              // render mermaid flowcharts in the "squared" style
     std::string squaredTheme = "boardroom";  // boardroom | linen | blueprint
     bool syncPreviewToEditor = false;        // reverse sync: scrolling the preview scrolls the editor
+    bool enableMath = true;                  // KaTeX math ($..$ / $$..$$), tokenizer-level
 };
 
 static MarkdownSettings sSettings;
@@ -95,6 +98,13 @@ static dispatch_block_t sPendingRender = nil;
 static std::string sResourcesDir;
 static std::string sFullTemplate; // HTML template with inlined JS/CSS
 
+// Per-document preview position (source line last synced to), so switching
+// away and back restores the preview where it was instead of jumping to the
+// top (AnotherMarkdown parity). Session-scoped, keyed by file path; updated
+// by both sync directions, applied after the re-render on buffer activation.
+static std::map<std::string, intptr_t> sScrollMemory;
+static intptr_t sRestoreScrollLine = -1;
+
 // Forward declarations
 static void togglePanel();
 static void syncWithCaretCmd();
@@ -105,6 +115,7 @@ static void showAboutCmd();
 static void exportToHtmlCmd();
 static void renderMarkdownDirect();
 static void renderMarkdownDeferred();
+static std::string getEditorText();
 // Preview → editor bridge (WKScriptMessageHandler callbacks)
 static void applyPreviewScrollToEditor(intptr_t docLine);
 static void locateWordFromPreview(NSString *word, intptr_t startLine,
@@ -144,17 +155,13 @@ static std::string getCurrentExtension() {
     return std::string(buf);
 }
 
-static bool isSupportedExtension() {
-    if (sSettings.allowAllExtensions) return true;
-    std::string ext = getCurrentExtension();
-    // Unsaved tabs ("new 1") and extensionless files have no extension;
-    // upstream Windows v0.9.1 gates these on their own setting (issue #133).
-    if (ext.empty()) return sSettings.supportFilesWithNoExt;
-    // Remove leading dot
+// Is `ext` (no dot, any case) in the comma-separated supported list?
+// Shared by the current-buffer gate below and the preview's local-.md-link
+// navigation (which opens clicked markdown files in the editor).
+static bool extensionInSupportedList(std::string ext) {
+    if (ext.empty()) return false;
     if (ext[0] == '.') ext = ext.substr(1);
-    // Lowercase
     for (auto &c : ext) c = tolower(c);
-    // Check against comma-separated list
     std::string exts = sSettings.supportedExtensions;
     for (auto &c : exts) c = tolower(c);
     size_t pos = 0;
@@ -169,6 +176,15 @@ static bool isSupportedExtension() {
         pos = comma + 1;
     }
     return false;
+}
+
+static bool isSupportedExtension() {
+    if (sSettings.allowAllExtensions) return true;
+    std::string ext = getCurrentExtension();
+    // Unsaved tabs ("new 1") and extensionless files have no extension;
+    // upstream Windows v0.9.1 gates these on their own setting (issue #133).
+    if (ext.empty()) return sSettings.supportFilesWithNoExt;
+    return extensionInSupportedList(ext);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -320,6 +336,32 @@ static void buildTemplate() {
             mermaidJS = readFileToString(sResourcesDir + "/mermaid.min.js");
         }
 
+        // KaTeX math (optional, default on) + marked extensions. The katex CSS
+        // references url(fonts/…woff2) relative to itself — but this CSS is
+        // INLINED into a template written next to the user's markdown, so the
+        // relative URLs must be rewritten to absolute file:// URLs of the
+        // plugin's katex-fonts dir (percent-encoded: the path contains
+        // "Application Support"). CSP already permits font-src file:.
+        std::string katexJS, katexCSS, markedKatexJS;
+        if (sSettings.enableMath) {
+            katexJS       = readFileToString(sResourcesDir + "/katex.min.js");
+            katexCSS      = readFileToString(sResourcesDir + "/katex.min.css");
+            markedKatexJS = readFileToString(sResourcesDir + "/marked-katex.min.js");
+            if (!katexCSS.empty()) {
+                NSString *fontsDir = [NSString stringWithUTF8String:
+                    (sResourcesDir + "/katex-fonts").c_str()];
+                std::string fontsURL([[[NSURL fileURLWithPath:fontsDir] absoluteString] UTF8String]);
+                const std::string needle = "url(fonts/";
+                const std::string repl   = "url(" + fontsURL + "/";
+                size_t p = 0;
+                while ((p = katexCSS.find(needle, p)) != std::string::npos) {
+                    katexCSS.replace(p, needle.size(), repl);
+                    p += repl.size();
+                }
+            }
+        }
+        std::string markedFootnoteJS = readFileToString(sResourcesDir + "/marked-footnote.min.js");
+
         std::string html = "<!DOCTYPE html>\n<html><head>\n<meta charset=\"utf-8\">\n";
         // Defense-in-depth CSP (upstream 0.9.3 security parity, bead nppmac-hoo).
         // The page's own scripts/styles are inline, squared loads as a file://
@@ -345,6 +387,34 @@ static void buildTemplate() {
         html += "<style media=\"(prefers-color-scheme: light)\">\n" + hljsLightCSS + "\n</style>\n";
         html += "<style media=\"(prefers-color-scheme: dark)\">\n" + hljsDarkCSS + "\n</style>\n";
 
+        // KaTeX stylesheet (font URLs rewritten above)
+        if (!katexCSS.empty()) {
+            html += "<style>\n" + katexCSS + "\n</style>\n";
+        }
+
+        // GitHub-style alerts ([!NOTE] … [!CAUTION]), footnotes, task checkboxes
+        html += R"CSS2(<style>
+.md-alert { border-left: 0.25em solid var(--color-border); padding: 8px 16px; margin: 0 0 16px; color: inherit; }
+.md-alert > :last-child { margin-bottom: 0; }
+.md-alert-title { display: flex; align-items: center; gap: 6px; font-weight: 600; margin-bottom: 4px; }
+.md-alert-note      { border-left-color: #0969da; } .md-alert-note      .md-alert-title { color: #0969da; }
+.md-alert-tip       { border-left-color: #1a7f37; } .md-alert-tip       .md-alert-title { color: #1a7f37; }
+.md-alert-important { border-left-color: #8250df; } .md-alert-important .md-alert-title { color: #8250df; }
+.md-alert-warning   { border-left-color: #9a6700; } .md-alert-warning   .md-alert-title { color: #9a6700; }
+.md-alert-caution   { border-left-color: #cf222e; } .md-alert-caution   .md-alert-title { color: #cf222e; }
+@media (prefers-color-scheme: dark) {
+  .md-alert-note      { border-left-color: #58a6ff; } .md-alert-note      .md-alert-title { color: #58a6ff; }
+  .md-alert-tip       { border-left-color: #3fb950; } .md-alert-tip       .md-alert-title { color: #3fb950; }
+  .md-alert-important { border-left-color: #bc8cff; } .md-alert-important .md-alert-title { color: #bc8cff; }
+  .md-alert-warning   { border-left-color: #d29922; } .md-alert-warning   .md-alert-title { color: #d29922; }
+  .md-alert-caution   { border-left-color: #f85149; } .md-alert-caution   .md-alert-title { color: #f85149; }
+}
+.footnotes { font-size: 85%; color: var(--color-blockquote); border-top: 1px solid var(--color-heading-border); margin-top: 24px; padding-top: 8px; }
+li > input[type="checkbox"] { cursor: pointer; }
+li:has(> input[type="checkbox"]) { list-style: none; margin-left: -1.4em; }
+</style>
+)CSS2";
+
         // Zoom
         html += "<style>body { zoom: " + std::to_string(sSettings.zoomLevel) + "%; }</style>\n";
         html += "<style>.squared-diagram{margin:16px 0;} .squared-diagram svg{max-width:100%;height:auto;}"
@@ -367,6 +437,20 @@ static void buildTemplate() {
         }
         if (!mermaidJS.empty()) {
             html += "<script>\n" + mermaidJS + "\n</script>\n";
+        }
+        // Marked extensions: tokenizer-level KaTeX (so _ and * inside $…$ are
+        // never mangled by emphasis parsing) and GFM footnotes. Registered via
+        // marked.use() right after the libs load; marked.parse() picks them up.
+        if (!katexJS.empty() && !markedKatexJS.empty()) {
+            html += "<script>\n" + katexJS + "\n</script>\n";
+            html += "<script>\n" + markedKatexJS + "\n</script>\n";
+            html += "<script>try{marked.use(markedKatex({throwOnError:false}));}"
+                    "catch(e){console.error('[katex]',e);}</script>\n";
+        }
+        if (!markedFootnoteJS.empty()) {
+            html += "<script>\n" + markedFootnoteJS + "\n</script>\n";
+            html += "<script>try{marked.use(markedFootnote());}"
+                    "catch(e){console.error('[footnote]',e);}</script>\n";
         }
 
         // The "squared" diagram engine, loaded as a file:// ES module from the plugin
@@ -489,6 +573,11 @@ function renderMarkdown(md) {
     document.getElementById('content').textContent = md;
   }
 
+  // GitHub-style alerts + clickable task checkboxes — both operate on the
+  // ALREADY-SANITIZED DOM, and only move/insert nodes from a fixed set.
+  _transformAlerts();
+  _wireTaskCheckboxes();
+
   // Cache-bust local images. WebKit's memory cache serves file:// images
   // by URL for the lifetime of the web process, so an image edited on disk
   // never refreshes while its URL stays the same. Native code bumps
@@ -543,6 +632,49 @@ function renderMarkdown(md) {
   if (window._searchQuery) {
     highlightMatches(window._searchQuery);
   }
+}
+
+// ─────────────── GitHub alerts + task checkboxes ───────────────
+// > [!NOTE] / [!TIP] / [!IMPORTANT] / [!WARNING] / [!CAUTION] blockquotes
+// become colored alert boxes (the blockquote element is kept — its block-N
+// id keeps working for scroll sync; only classes + a title row are added).
+var ALERT_KINDS = { NOTE:'note', TIP:'tip', IMPORTANT:'important',
+                    WARNING:'warning', CAUTION:'caution' };
+function _transformAlerts() {
+  document.querySelectorAll('#content blockquote').forEach(function(bq) {
+    var p = bq.firstElementChild;
+    if (!p || p.tagName !== 'P' || !p.firstChild) return;
+    var t = p.firstChild;
+    if (t.nodeType !== 3) return;                      // must start with text
+    var m = t.nodeValue.match(/^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*/);
+    if (!m) return;
+    var kind = ALERT_KINDS[m[1]];
+    t.nodeValue = t.nodeValue.slice(m[0].length);
+    if (!t.nodeValue) {
+      t.remove();
+      if (!p.firstChild) p.remove();                   // marker was alone in its <p>
+    }
+    bq.classList.add('md-alert', 'md-alert-' + kind);
+    var title = document.createElement('div');
+    title.className = 'md-alert-title';
+    title.textContent = m[1].charAt(0) + m[1].slice(1).toLowerCase();
+    bq.insertBefore(title, bq.firstChild);
+  });
+}
+
+// GFM task-list checkboxes: enable them and report toggles to native code,
+// which flips the [ ]/[x] marker in the SOURCE (AnotherMarkdown parity).
+// The index is the checkbox's DOM order — native counts task markers in
+// source order, which matches for GFM tasks (they render in line order).
+function _wireTaskCheckboxes() {
+  var boxes = document.querySelectorAll('#content li > input[type="checkbox"]');
+  boxes.forEach(function(box, i) {
+    box.removeAttribute('disabled');
+    box.addEventListener('change', function() {
+      if (_bridge) _bridge.postMessage({ type: 'taskToggle', index: i,
+                                         checked: !!box.checked });
+    });
+  });
 }
 
 // ───────────────────── In-document search ─────────────────────
@@ -939,6 +1071,41 @@ document.addEventListener('dblclick', function() {
                         startLine: startLine, endLine: endLine, occ: occ });
 }, true);
 
+// ───────────── Image drop / paste into the preview ─────────────
+// Dropping (or pasting) an image onto the preview sends it to native code,
+// which saves it next to the document as img/NNN.ext and inserts
+// ![](img/NNN.ext) at the editor caret (AnotherMarkdown parity). dragover
+// must be cancelled or WebKit navigates to the dropped file.
+function _postImageFile(f) {
+  var fr = new FileReader();
+  fr.onloadend = function() {
+    if (_bridge && typeof fr.result === 'string')
+      _bridge.postMessage({ type: 'imageDrop', name: f.name || '', data: fr.result });
+  };
+  fr.readAsDataURL(f);
+}
+['dragover', 'dragenter'].forEach(function(ev) {
+  window.addEventListener(ev, function(e) { e.preventDefault(); });
+});
+window.addEventListener('drop', function(e) {
+  e.preventDefault();
+  if (!_bridge || !e.dataTransfer) return;
+  Array.prototype.forEach.call(e.dataTransfer.files || [], function(f) {
+    if (/^image\//.test(f.type)) _postImageFile(f);
+  });
+});
+window.addEventListener('paste', function(e) {
+  if (!_bridge || !e.clipboardData) return;
+  var handled = false;
+  Array.prototype.forEach.call(e.clipboardData.items || [], function(it) {
+    if (it.kind === 'file' && /^image\//.test(it.type)) {
+      var f = it.getAsFile();
+      if (f) { handled = true; _postImageFile(f); }
+    }
+  });
+  if (handled) e.preventDefault();
+});
+
 // Initialize mermaid if available
 if (typeof mermaid !== 'undefined') {
   mermaid.initialize({startOnLoad: false, theme: 'default'});
@@ -997,6 +1164,7 @@ static void loadSettings() {
         if ((v = dict[@"enableSquared"])) sSettings.enableSquared = [v boolValue];
         if ((s = dict[@"squaredTheme"])) sSettings.squaredTheme = [s UTF8String];
         if ((v = dict[@"syncPreviewToEditor"])) sSettings.syncPreviewToEditor = [v boolValue];
+        if ((v = dict[@"enableMath"])) sSettings.enableMath = [v boolValue];
 
         // Migration: ensure .mmd is in the supported extensions list
         {
@@ -1039,6 +1207,7 @@ static void saveSettings() {
             @"enableSquared": @(sSettings.enableSquared),
             @"squaredTheme": @(sSettings.squaredTheme.c_str()),
             @"syncPreviewToEditor": @(sSettings.syncPreviewToEditor),
+            @"enableMath": @(sSettings.enableMath),
         };
         NSData *data = [NSJSONSerialization dataWithJSONObject:dict
                                                       options:NSJSONWritingPrettyPrinted error:nil];
@@ -1350,6 +1519,31 @@ static void printMarkdownPreview() {
     NSURL *url = action.request.URL;
     if (url && ([@"http" isEqualToString:url.scheme] || [@"https" isEqualToString:url.scheme])) {
         [[NSWorkspace sharedWorkspace] openURL:url];
+        handler(WKNavigationActionPolicyCancel);
+        return;
+    }
+    // Same-document fragment (footnote refs, [](#anchor)): let WebKit do the
+    // in-page jump — same file URL + fragment never reloads the page.
+    if (url.isFileURL && url.fragment.length && !sCurrentTempHtmlPath.empty() &&
+        [url.path isEqualToString:
+            [NSString stringWithUTF8String:sCurrentTempHtmlPath.c_str()]]) {
+        handler(WKNavigationActionPolicyAllow);
+        return;
+    }
+    // A link to an existing local Markdown file (relative links resolve
+    // against the markdown's own directory, since the page lives there):
+    // open it in the editor instead of navigating the preview
+    // (AnotherMarkdown parity). Restricted to the supported-extension list.
+    if (url.isFileURL && action.navigationType == WKNavigationTypeLinkActivated) {
+        NSString *p = url.path;
+        BOOL isDir = NO;
+        if (p.length &&
+            [[NSFileManager defaultManager] fileExistsAtPath:p isDirectory:&isDir] &&
+            !isDir &&
+            extensionInSupportedList(std::string([p.pathExtension UTF8String] ?: ""))) {
+            nppData._sendMessage(nppData._nppHandle, NPPM_DOOPEN, 0,
+                                 (intptr_t)p.UTF8String);
+        }
     }
     handler(WKNavigationActionPolicyCancel);
 }
@@ -1375,11 +1569,103 @@ static void printMarkdownPreview() {
 
 static MarkdownNavigationDelegate *sNavDelegate = nil;
 
+// A checkbox was toggled in the preview: flip the matching [ ]/[x] in the
+// SOURCE. `nowChecked` is the checkbox's NEW state; the source must still
+// hold the OLD state at the mapped position or nothing is changed (the
+// preview then self-corrects on the re-render the edit triggers).
+static void toggleTaskInSource(intptr_t index, bool nowChecked) {
+    if (!sPanelVisible || index < 0) return;
+    NppHandle h = getCurScintilla();
+    if (!h) return;
+
+    std::string text = getEditorText();
+    intptr_t off = nmpTaskMarkerOffset(text, index);
+    if (off < 0 || (size_t)off >= text.size()) return;
+
+    char cur = text[(size_t)off];
+    bool curChecked = (cur == 'x' || cur == 'X');
+    if (curChecked == nowChecked) return;   // mapping drift — refuse the edit
+
+    const char *repl = nowChecked ? "x" : " ";
+    sci(h, SCI_SETTARGETSTART, (uintptr_t)off);
+    sci(h, SCI_SETTARGETEND, (uintptr_t)(off + 1));
+    sci(h, SCI_REPLACETARGET, 1, (intptr_t)repl);
+    // SCN_MODIFIED re-renders (debounced); the preview state already matches.
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Image drop/paste from the preview: decode the data: URL, save it next to
+// the document as img/NNN.ext (010, 015, 020… — AnotherMarkdown's numbering)
+// and insert ![](img/NNN.ext) at the editor caret. Unsaved buffers have no
+// directory to save into → silently skipped (logged).
+// ─────────────────────────────────────────────────────────────────────────────
+static void insertDroppedImage(NSString *dataURL) {
+    if (!sPanelVisible) return;
+    if (![dataURL hasPrefix:@"data:image/"]) return;
+    NSRange comma = [dataURL rangeOfString:@","];
+    if (comma.location == NSNotFound) return;
+    NSString *header = [dataURL substringToIndex:comma.location];
+    if ([header rangeOfString:@";base64"].location == NSNotFound) return;
+
+    NSData *bytes = [[NSData alloc]
+        initWithBase64EncodedString:[dataURL substringFromIndex:comma.location + 1]
+                            options:NSDataBase64DecodingIgnoreUnknownCharacters];
+    if (!bytes.length) return;
+
+    // Extension from the MIME subtype; keep it to a safe known set.
+    NSString *sub = [header substringFromIndex:[@"data:image/" length]];
+    sub = [[[sub componentsSeparatedByString:@";"] firstObject] lowercaseString] ?: @"png";
+    NSDictionary<NSString *, NSString *> *extMap = @{
+        @"png": @"png", @"jpeg": @"jpg", @"jpg": @"jpg", @"gif": @"gif",
+        @"webp": @"webp", @"tiff": @"tiff", @"bmp": @"bmp", @"svg+xml": @"svg",
+        @"heic": @"heic",
+    };
+    NSString *ext = extMap[sub] ?: @"png";
+
+    std::string fp = getCurrentFilePath();
+    if (fp.empty()) {
+        NSLog(@"[MarkdownPanel] Image drop ignored: save the document first.");
+        return;
+    }
+    NSString *mdDir  = [[NSString stringWithUTF8String:fp.c_str()] stringByDeletingLastPathComponent];
+    NSString *imgDir = [mdDir stringByAppendingPathComponent:@"img"];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if (![fm createDirectoryAtPath:imgDir withIntermediateDirectories:YES
+                        attributes:nil error:nil]) return;
+
+    // Next free number: max numeric stem + 5, starting at 010.
+    long maxNum = 5;
+    for (NSString *f in ([fm contentsOfDirectoryAtPath:imgDir error:nil] ?: @[])) {
+        NSString *stem = [f stringByDeletingPathExtension];
+        if (stem.length &&
+            [stem rangeOfCharacterFromSet:
+                 [[NSCharacterSet decimalDigitCharacterSet] invertedSet]].location == NSNotFound) {
+            long v = [stem integerValue];
+            if (v > maxNum) maxNum = v;
+        }
+    }
+    NSString *name = [NSString stringWithFormat:@"%03ld.%@", maxNum + 5, ext];
+    NSString *dest = [imgDir stringByAppendingPathComponent:name];
+    if (![bytes writeToFile:dest atomically:YES]) {
+        NSLog(@"[MarkdownPanel] Image drop: could not write %@", dest);
+        return;
+    }
+
+    NppHandle h = getCurScintilla();
+    if (!h) return;
+    NSString *markup = [NSString stringWithFormat:@"![](img/%@)", name];
+    sci(h, SCI_REPLACESEL, 0, (intptr_t)markup.UTF8String);
+    // SCN_MODIFIED re-renders; the new file is inside the page's read scope
+    // (same directory tree as the markdown), so the image shows immediately.
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // JS → native bridge. The template posts to window.webkit.messageHandlers.
-// nppmd; WebKit delivers on the main thread. Two message types today:
+// nppmd; WebKit delivers on the main thread. Message types:
 //   { type:'scroll',  line }                      — reverse scroll sync
 //   { type:'wordTap', word, startLine, endLine, occ } — double-click locate
+//   { type:'taskToggle', index, checked }         — checkbox write-back
+//   { type:'imageDrop', name, data }              — image drop/paste insert
 // ─────────────────────────────────────────────────────────────────────────────
 @interface _NMPScriptBridge : NSObject <WKScriptMessageHandler>
 @end
@@ -1394,7 +1680,14 @@ static MarkdownNavigationDelegate *sNavDelegate = nil;
     NSString *type = [body[@"type"] isKindOfClass:[NSString class]] ? body[@"type"] : nil;
     if ([type isEqualToString:@"scroll"]) {
         NSNumber *line = [body[@"line"] isKindOfClass:[NSNumber class]] ? body[@"line"] : nil;
-        if (line) applyPreviewScrollToEditor((intptr_t)line.integerValue);
+        if (line) {
+            // Remember the preview position for the switch-back restore even
+            // when reverse sync is off — the user scrolled the preview HERE,
+            // and that is what "come back to the same place" must mean.
+            if (!sCurrentFilePath.empty())
+                sScrollMemory[sCurrentFilePath] = (intptr_t)line.integerValue;
+            applyPreviewScrollToEditor((intptr_t)line.integerValue);
+        }
     } else if ([type isEqualToString:@"wordTap"]) {
         NSString *word = [body[@"word"] isKindOfClass:[NSString class]] ? body[@"word"] : nil;
         NSNumber *s = [body[@"startLine"] isKindOfClass:[NSNumber class]] ? body[@"startLine"] : nil;
@@ -1404,6 +1697,14 @@ static MarkdownNavigationDelegate *sNavDelegate = nil;
             locateWordFromPreview(word, (intptr_t)s.integerValue,
                                   (intptr_t)e.integerValue,
                                   o ? (intptr_t)o.integerValue : 0);
+    } else if ([type isEqualToString:@"taskToggle"]) {
+        NSNumber *idx = [body[@"index"]   isKindOfClass:[NSNumber class]] ? body[@"index"]   : nil;
+        NSNumber *chk = [body[@"checked"] isKindOfClass:[NSNumber class]] ? body[@"checked"] : nil;
+        if (idx && chk)
+            toggleTaskInSource((intptr_t)idx.integerValue, chk.boolValue);
+    } else if ([type isEqualToString:@"imageDrop"]) {
+        NSString *data = [body[@"data"] isKindOfClass:[NSString class]] ? body[@"data"] : nil;
+        if (data) insertDroppedImage(data);
     }
 }
 @end
@@ -1787,7 +2088,18 @@ static void renderMarkdownDirect() {
 
         NSString *js = [NSString stringWithFormat:@"window._imgGen=%ld; renderMarkdown(%@);",
                                                   sImageGeneration, jsonEscaped];
-        [sWebView evaluateJavaScript:js completionHandler:nil];
+        [sWebView evaluateJavaScript:js completionHandler:^(id r, NSError *e) {
+            (void)r; (void)e;
+            // Buffer switch with a remembered position: re-apply it now that
+            // the new document's DOM (and blockMap) exist. scrollToLine()
+            // masks its own smooth scroll from the reverse-sync reporter.
+            if (sRestoreScrollLine >= 0 && sWebView) {
+                NSString *sjs = [NSString stringWithFormat:@"scrollToLine(%ld);",
+                                                           (long)sRestoreScrollLine];
+                sRestoreScrollLine = -1;
+                [sWebView evaluateJavaScript:sjs completionHandler:nil];
+            }
+        }];
     }
 }
 
@@ -1859,6 +2171,9 @@ static void syncScroll() {
     // change that was already covered.
     sLastCaretLine        = caretLine;
     sLastFirstVisibleLine = firstVisibleDoc;
+
+    // Remember where this document's preview is for the switch-back restore.
+    if (!sCurrentFilePath.empty()) sScrollMemory[sCurrentFilePath] = targetLine;
 
     // Debounce scroll commands — SCN_UPDATEUI fires very frequently
     // (every paint, every selection change, every scroll tick).
@@ -2475,13 +2790,13 @@ static void exportCurrentToPdfCmd()  { exportCurrentFile(true);  }
 
 static void showSettingsCmd() {
     @autoreleasepool {
-        NSPanel *dlg = [[NSPanel alloc] initWithContentRect:NSMakeRect(200, 200, 420, 458)
+        NSPanel *dlg = [[NSPanel alloc] initWithContentRect:NSMakeRect(200, 200, 420, 486)
                                                   styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
                                                     backing:NSBackingStoreBuffered defer:NO];
         [dlg setTitle:@"Markdown Panel Settings"];
         NSView *cv = [dlg contentView];
         _NMPSettingsCtl *ctl = [[_NMPSettingsCtl alloc] init];
-        CGFloat y = 418;
+        CGFloat y = 446;
 
         // Zoom
         NSTextField *zoomLabel = [NSTextField labelWithString:@"Zoom Level:"];
@@ -2539,6 +2854,12 @@ static void showSettingsCmd() {
         mermaidCheck.frame = NSMakeRect(20, y, 350, 20);
         mermaidCheck.state = sSettings.enableMermaid ? NSControlStateValueOn : NSControlStateValueOff;
         [cv addSubview:mermaidCheck];
+        y -= 28;
+
+        NSButton *mathCheck = [NSButton checkboxWithTitle:@"Enable math rendering (KaTeX, $…$ and $$…$$)" target:nil action:nil];
+        mathCheck.frame = NSMakeRect(20, y, 380, 20);
+        mathCheck.state = sSettings.enableMath ? NSControlStateValueOn : NSControlStateValueOff;
+        [cv addSubview:mathCheck];
         y -= 28;
 
         // Squared flow diagrams + theme radios, gated on the checkbox
@@ -2609,6 +2930,8 @@ static void showSettingsCmd() {
         sSettings.syncWithFirstVisibleLine = firstLineCheck.state == NSControlStateValueOn;
         bool newMermaid = mermaidCheck.state == NSControlStateValueOn;
         if (newMermaid != sSettings.enableMermaid) { sSettings.enableMermaid = newMermaid; needsReload = true; }
+        bool newMath = mathCheck.state == NSControlStateValueOn;
+        if (newMath != sSettings.enableMath) { sSettings.enableMath = newMath; needsReload = true; }
         bool newSquared = squaredCheck.state == NSControlStateValueOn;
         if (newSquared != sSettings.enableSquared) { sSettings.enableSquared = newSquared; needsReload = true; }
         std::string newTheme = themeLinen.state == NSControlStateValueOn ? "linen"
@@ -2664,13 +2987,18 @@ static void showAboutCmd() {
             "Features:\n"
             "- Live preview as you type\n"
             "- Syntax highlighting for code blocks\n"
+            "- Math rendering with KaTeX ($…$, $$…$$)\n"
+            "- GitHub alerts ([!NOTE], [!TIP], …) and footnotes\n"
+            "- Clickable task checkboxes (updates the source)\n"
+            "- Drop or paste images into the preview\n"
+            "- Click local .md links to open them in the editor\n"
             "- Relative image support\n"
             "- Dark mode support\n"
-            "- Scroll synchronization\n"
+            "- Scroll synchronization (position kept per document)\n"
             "- Export to HTML\n"
             "- YAML frontmatter display\n"
             "- Mermaid diagram support (optional)\n\n"
-            "Rendering: marked.js + highlight.js in WKWebView\n\n"
+            "Rendering: marked.js + KaTeX + highlight.js in WKWebView\n\n"
             "Original Windows plugin by Jens Wollgarten (GPLv2)\n"
             "macOS port using native WebKit rendering.";
         [alert addButtonWithTitle:@"OK"];
@@ -2752,8 +3080,30 @@ extern "C" NPP_EXPORT void beNotified(SCNotification *n) {
             if (sPanelVisible) {
                 sLastRenderedText.clear();
                 sCurrentFilePath.clear();
-                sLastCaretLine        = -1;
-                sLastFirstVisibleLine = -1;
+
+                // Remembered preview position for the newly active document?
+                // Prime the sync trackers with the CURRENT caret/viewport so
+                // the activation's SCN_UPDATEUI doesn't immediately override
+                // the restore with a caret-line sync. No memory → reset the
+                // trackers as before (first caret move syncs normally).
+                {
+                    std::string np = getCurrentFilePath();
+                    auto hit = sScrollMemory.find(np);
+                    sRestoreScrollLine =
+                        (!np.empty() && hit != sScrollMemory.end()) ? hit->second : -1;
+                }
+                if (sRestoreScrollLine >= 0) {
+                    NppHandle h = getCurScintilla();
+                    if (h) {
+                        intptr_t pos = sci(h, SCI_GETCURRENTPOS);
+                        sLastCaretLine = sci(h, SCI_LINEFROMPOSITION, (uintptr_t)pos);
+                        intptr_t fv = sci(h, SCI_GETFIRSTVISIBLELINE);
+                        sLastFirstVisibleLine = sci(h, SCI_DOCLINEFROMVISIBLE, (uintptr_t)fv);
+                    }
+                } else {
+                    sLastCaretLine        = -1;
+                    sLastFirstVisibleLine = -1;
+                }
                 renderMarkdownDeferred();
 
                 // Auto-show/hide based on extension
