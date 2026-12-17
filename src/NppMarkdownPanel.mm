@@ -26,7 +26,7 @@
 // ═══════════════════════════════════════════════════════════════════════════
 
 static const char *PLUGIN_NAME = "Markdown Panel";
-static const int NB_FUNC = 15;
+static const int NB_FUNC = 16;
 static FuncItem funcItem[NB_FUNC];
 static NppData nppData;
 
@@ -40,7 +40,23 @@ enum {
     kCmdSyncFirstVisible = 5,
 };
 
-static const int RENDER_DEBOUNCE_MS = 400;
+// Re-render debounce while typing, adaptive (idea from NppOmniMark's
+// AdaptiveDebouncer). NppOmniMark tiers by line count, but it renders
+// incrementally off the main thread; this plugin re-renders the whole
+// document, and that cost grows super-linearly (measured 2026-12-17: 499
+// lines ≈ 70 ms, 2999 ≈ 760 ms, 6001 ≈ 8.2 s). So the tier is chosen from
+// the MEASURED duration of the previous render of the same document: cheap
+// documents refresh almost immediately, expensive ones keep the original
+// 400 ms so typing never queues renders behind each other. Unknown cost
+// (first render after a tab switch) and diagram documents (mermaid/squared
+// re-run asynchronously on every render and would flicker) keep 400 ms.
+static const int RENDER_DEBOUNCE_MS       = 400;   // default / expensive / diagram docs
+static const int RENDER_DEBOUNCE_SMALL_MS = 40;    // last render < 60 ms
+static const int RENDER_DEBOUNCE_MED_MS   = 120;   // last render < 200 ms
+// Set by renderMarkdownDirect for the document it just rendered; reset on
+// buffer activation.
+static bool   sLastRenderHadDiagrams = false;
+static double sLastRenderMs          = -1;         // < 0 = unknown
 
 // ═══════════════════════════════════════════════════════════════════════════
 //  Settings
@@ -60,6 +76,15 @@ struct MarkdownSettings {
     bool syncPreviewToEditor = false;        // reverse sync: scrolling the preview scrolls the editor
     bool enableMath = true;                  // KaTeX math ($..$ / $$..$$), tokenizer-level
     bool editInPreview = false;              // type in the preview, edits land in the source (mdnotepad harvest)
+    // PDF page setup (menu "PDF Page Setup…", native NSPageLayout panel).
+    // Empty paper name AND zero size = never configured → the system default
+    // paper (NSPrintInfo.sharedPrintInfo, i.e. the user's default paper size).
+    std::string pdfPaperName;                // e.g. "iso-a4", "na-letter"
+    double pdfPaperWidth  = 0;               // points, portrait-normalized (w <= h)
+    double pdfPaperHeight = 0;
+    int pdfOrientation = 0;                  // 0 portrait, 1 landscape
+    int pdfScale = 100;                      // percent
+    std::string pdfMargins = "standard";     // standard 0.5in | narrow 0.25in | wide 1in | none
 };
 
 static MarkdownSettings sSettings;
@@ -1311,6 +1336,20 @@ static void loadSettings() {
         if ((s = dict[@"supportedExtensions"])) sSettings.supportedExtensions = [s UTF8String];
         if ((v = dict[@"enableMermaid"])) sSettings.enableMermaid = [v boolValue];
         if ((v = dict[@"editInPreview"])) sSettings.editInPreview = [v boolValue];
+        if ([dict[@"pdfPaperName"] isKindOfClass:[NSString class]])
+            sSettings.pdfPaperName = [dict[@"pdfPaperName"] UTF8String] ?: "";
+        if ([dict[@"pdfPaperWidth"] isKindOfClass:[NSNumber class]])
+            sSettings.pdfPaperWidth = [dict[@"pdfPaperWidth"] doubleValue];
+        if ([dict[@"pdfPaperHeight"] isKindOfClass:[NSNumber class]])
+            sSettings.pdfPaperHeight = [dict[@"pdfPaperHeight"] doubleValue];
+        if ([dict[@"pdfOrientation"] isKindOfClass:[NSNumber class]])
+            sSettings.pdfOrientation = [dict[@"pdfOrientation"] intValue] == 1 ? 1 : 0;
+        if ([dict[@"pdfScale"] isKindOfClass:[NSNumber class]]) {
+            int sc = [dict[@"pdfScale"] intValue];
+            sSettings.pdfScale = (sc < 10) ? 10 : (sc > 400) ? 400 : sc;
+        }
+        if ([dict[@"pdfMargins"] isKindOfClass:[NSString class]])
+            sSettings.pdfMargins = [dict[@"pdfMargins"] UTF8String] ?: "standard";
         if ((v = dict[@"enableSquared"])) sSettings.enableSquared = [v boolValue];
         if ((s = dict[@"squaredTheme"])) sSettings.squaredTheme = [s UTF8String];
         if ((v = dict[@"syncPreviewToEditor"])) sSettings.syncPreviewToEditor = [v boolValue];
@@ -1359,6 +1398,12 @@ static void saveSettings() {
             @"syncPreviewToEditor": @(sSettings.syncPreviewToEditor),
             @"enableMath": @(sSettings.enableMath),
             @"editInPreview": @(sSettings.editInPreview),
+            @"pdfPaperName": @(sSettings.pdfPaperName.c_str()),
+            @"pdfPaperWidth": @(sSettings.pdfPaperWidth),
+            @"pdfPaperHeight": @(sSettings.pdfPaperHeight),
+            @"pdfOrientation": @(sSettings.pdfOrientation),
+            @"pdfScale": @(sSettings.pdfScale),
+            @"pdfMargins": @(sSettings.pdfMargins.c_str()),
         };
         NSData *data = [NSJSONSerialization dataWithJSONObject:dict
                                                       options:NSJSONWritingPrettyPrinted error:nil];
@@ -2314,6 +2359,11 @@ static void renderMarkdownDirect() {
     if (ext == "mmd") {
         text = "```mermaid\n" + text + "\n```\n";
     }
+    // Debounce tiering input: does this document draw diagrams? (A mermaid
+    // fence opener — ``` or ~~~, any indentation — with an engine enabled.)
+    sLastRenderHadDiagrams = (sSettings.enableMermaid || sSettings.enableSquared) &&
+                             (text.find("```mermaid") != std::string::npos ||
+                              text.find("~~~mermaid") != std::string::npos);
 
     // Check if baseURL needs updating (file path changed)
     std::string newPath = getCurrentFilePath();
@@ -2353,8 +2403,15 @@ static void renderMarkdownDirect() {
             @"window._imgGen=%ld; window._nmpOutlineShown=%d; "
             @"window._nmpEditable=%d; window._nmpEolMode=%d; renderMarkdown(%@);",
             sImageGeneration, sOutlineShown ? 1 : 0, editable, eolMode, jsonEscaped];
+        // Wall time of the synchronous render (incl. any queueing in the web
+        // process) drives the adaptive debounce. Only kept if the document
+        // is still the one this render was for.
+        CFAbsoluteTime renderStart = CFAbsoluteTimeGetCurrent();
+        std::string renderPath = sCurrentFilePath;
         [sWebView evaluateJavaScript:js completionHandler:^(id r, NSError *e) {
             (void)r; (void)e;
+            if (renderPath == sCurrentFilePath)
+                sLastRenderMs = (CFAbsoluteTimeGetCurrent() - renderStart) * 1000.0;
             // Buffer switch with a remembered position: re-apply it now that
             // the new document's DOM (and blockMap) exist. scrollToLine()
             // masks its own smooth scroll from the reverse-sync reporter.
@@ -2379,7 +2436,12 @@ static void renderMarkdownDeferred() {
         renderMarkdownDirect();
         sPendingRender = nil;
     });
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, RENDER_DEBOUNCE_MS * NSEC_PER_MSEC),
+    int delayMs = RENDER_DEBOUNCE_MS;
+    if (!sLastRenderHadDiagrams && sLastRenderMs >= 0) {
+        if (sLastRenderMs < 60.0)       delayMs = RENDER_DEBOUNCE_SMALL_MS;
+        else if (sLastRenderMs < 200.0) delayMs = RENDER_DEBOUNCE_MED_MS;
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)delayMs * NSEC_PER_MSEC),
                    dispatch_get_main_queue(), sPendingRender);
 }
 
@@ -2711,8 +2773,8 @@ static void saveMarkdownAsPDF() {
         }
         panel.nameFieldStringValue = [base stringByAppendingPathExtension:@"pdf"];
         if ([panel runModal] == NSModalResponseOK && panel.URL) {
-            // Paginated US-Letter PDF (same print path as the menu export), on the
-            // panel's own WebView + its host window.
+            // Paginated PDF using the PDF page setup (same print path as the
+            // menu export), on the panel's own WebView + its host window.
             writePaginatedPdf(sWebView, sWebView.window ?: g_floatingPanel, panel.URL);
         }
     }
@@ -2899,7 +2961,19 @@ static NSString *const kExportSettleJS =
 // live preview DOM is never mutated. Async (fetch) → callAsyncJavaScript.
 static NSString *const kExportInlineHtmlJS =
     @"const clone = document.documentElement.cloneNode(true);"
-     "clone.querySelectorAll('script, #nmp-outline').forEach(s => s.remove());"
+     // <link> elements are never ours (the template has none; DOMPurify strips
+     // them from content): the squared engine injects modulepreload links to
+     // its file:// chunks (local paths!) and a Google Fonts stylesheet.
+     "clone.querySelectorAll('script, link, #nmp-outline').forEach(s => s.remove());"
+     // No math in the exported content → drop the KaTeX stylesheet (its
+     // @font-face rules point at the plugin's font files; see
+     // inlineExportFileURLs for the math case).
+     "if (!clone.querySelector('#content .katex')) {"
+     "  clone.querySelectorAll('style').forEach(st => {"
+     "    const t = st.textContent || '';"
+     "    if (t.indexOf('@font-face') >= 0 && t.indexOf('KaTeX_') >= 0) st.remove();"
+     "  });"
+     "}"
      "const imgs = Array.from(clone.querySelectorAll('img'));"
      "for (const img of imgs) { try {"
      "  const s = img.getAttribute('src');"
@@ -2961,6 +3035,68 @@ static bool exportRenderAndSettle(const std::string &text) {
     return true;   // proceed to capture even if diagrams didn't fully settle
 }
 
+// Make an exported HTML string self-contained and free of local paths: every
+// CSS url(file:…) — in practice the KaTeX @font-face sources, which the
+// template rewrites to absolute file:// URLs of the plugin's font folder —
+// becomes a data: URI when it names an existing file inside the plugin's
+// resources dir, and an inert url(data:,) otherwise (the vendored fonts are
+// woff2-only, so the woff/ttf fallbacks never existed). Read natively: the
+// export WebView's read-access scope is the document's folder, so an in-page
+// fetch of the fonts would be refused. Without this, every HTML export
+// carried the user's home path and rendered formulas in fallback fonts on
+// any other machine (bead nppmac-7dw).
+static NSString *inlineExportFileURLs(NSString *html) {
+    // alloc/init (an OWNED reference): this plugin is compiled WITHOUT ARC, so
+    // caching a convenience-constructor (autoreleased) object in a static
+    // leaves a dangling pointer once the pool drains — the second export then
+    // crashed in objc_msgSend. Owned + never released = lives for the process.
+    static NSRegularExpression *re = nil;
+    if (!re) {
+        re = [[NSRegularExpression alloc] initWithPattern:
+                  @"url\\(\\s*([\"']?)(file:[^)\"']+)\\1\\s*\\)" options:0 error:nil];
+    }
+    if (!re || !html.length) return html;
+    NSString *resDir = [[NSString stringWithUTF8String:sResourcesDir.c_str()] stringByStandardizingPath];
+    NSString *resPrefix = [resDir stringByAppendingString:@"/"];
+    NSDictionary<NSString *, NSString *> *mimeByExt = @{
+        @"woff2": @"font/woff2", @"woff": @"font/woff", @"ttf": @"font/ttf", @"otf": @"font/otf",
+        @"png": @"image/png", @"svg": @"image/svg+xml", @"gif": @"image/gif",
+        @"jpg": @"image/jpeg", @"jpeg": @"image/jpeg", @"webp": @"image/webp",
+    };
+    NSMutableDictionary<NSString *, NSString *> *cache = [NSMutableDictionary dictionary];
+    NSMutableString *out = [NSMutableString stringWithCapacity:html.length];
+    __block NSUInteger last = 0, inlined = 0, neutralized = 0;
+    [re enumerateMatchesInString:html options:0 range:NSMakeRange(0, html.length)
+                      usingBlock:^(NSTextCheckingResult *m, NSMatchingFlags flags, BOOL *stop) {
+        (void)flags; (void)stop;
+        [out appendString:[html substringWithRange:NSMakeRange(last, m.range.location - last)]];
+        NSString *urlStr = [html substringWithRange:[m rangeAtIndex:2]];
+        NSString *rep = cache[urlStr];
+        if (!rep) {
+            NSURL *u = [NSURL URLWithString:urlStr];
+            NSString *path = u.isFileURL ? [u.path stringByStandardizingPath] : nil;
+            if (path && resDir.length && [path hasPrefix:resPrefix]) {
+                NSData *bytes = [NSData dataWithContentsOfFile:path];
+                NSString *mime = mimeByExt[path.pathExtension.lowercaseString];
+                if (bytes.length && mime) {
+                    rep = [NSString stringWithFormat:@"url(data:%@;base64,%@)", mime,
+                              [bytes base64EncodedStringWithOptions:0]];
+                    inlined++;
+                }
+            }
+            if (!rep) { rep = @"url(data:,)"; neutralized++; }
+            cache[urlStr] = rep;
+        }
+        [out appendString:rep];
+        last = NSMaxRange(m.range);
+    }];
+    if (last == 0) return html;   // no file: URLs at all
+    [out appendString:[html substringFromIndex:last]];
+    NSLog(@"[MarkdownPanel] HTML export: inlined %lu local resource(s), neutralized %lu missing.",
+          (unsigned long)inlined, (unsigned long)neutralized);
+    return out;
+}
+
 // Capture the rendered preview as self-contained HTML → destURL.
 static bool exportCaptureHtml(NSURL *destURL) {
     __block bool done = false, ok = false;
@@ -2971,9 +3107,10 @@ static bool exportCaptureHtml(NSURL *destURL) {
                        inContentWorld:WKContentWorld.pageWorld
                     completionHandler:^(id result, NSError *error){
             if ([result isKindOfClass:[NSString class]]) {
+                NSString *html = inlineExportFileURLs((NSString *)result);
                 NSError *werr = nil;
-                ok = [(NSString *)result writeToURL:destURL atomically:YES
-                                           encoding:NSUTF8StringEncoding error:&werr];
+                ok = [html writeToURL:destURL atomically:YES
+                             encoding:NSUTF8StringEncoding error:&werr];
                 if (!ok) NSLog(@"[MarkdownPanel] HTML write failed: %@", werr);
             } else {
                 NSLog(@"[MarkdownPanel] HTML capture failed: %@", error);
@@ -2985,19 +3122,130 @@ static bool exportCaptureHtml(NSURL *destURL) {
     return ok;
 }
 
-// Write `webView`'s rendered content as a PAGINATED US-Letter PDF to destURL via
-// WebKit's print path (reflows to the printable width + paginates down real
-// pages, instead of one long continuous page). WKWebView requires the
-// modal-for-window variant — the plain -runOperation runs away (huge invalid
-// file, never returns) — so it's async; we pump until the delegate fires. Shared
-// by the silent menu export and the toolbar "Save as PDF". No host changes.
+// ─────────────────────────────────────────────────────────────────────────────
+// PDF page setup (harvested idea: NppOmniMark / MarkdownViewer++ / MahiMarkD++
+// PDF options). macOS-native: the menu command opens the standard Page Setup
+// panel (paper size, orientation, scale) plus a Margins accessory; the result
+// is persisted in the plugin settings and used by every PDF export (menu
+// export + toolbar "Save as PDF"). Never configured → the user's system
+// default paper (A4 users get A4) instead of the old hardcoded US Letter.
+// Print keeps its own print-panel choices.
+// ─────────────────────────────────────────────────────────────────────────────
+static CGFloat pdfMarginPoints(const std::string &preset) {
+    if (preset == "narrow") return 18.0;   // 0.25 in
+    if (preset == "wide")   return 72.0;   // 1 in
+    if (preset == "none")   return 0.0;
+    return 36.0;                           // "standard" (and anything unknown): 0.5 in
+}
+
+// A fresh NSPrintInfo carrying the persisted page setup.
+static NSPrintInfo *pdfPrintInfoFromSettings() {
+    NSPrintInfo *info = [[NSPrintInfo sharedPrintInfo] copy];
+    bool paperSet = false;
+    if (!sSettings.pdfPaperName.empty()) {
+        NSString *name = [NSString stringWithUTF8String:sSettings.pdfPaperName.c_str()];
+        if (name.length) {
+            info.paperName = name;
+            // AppKit silently ignores unknown names — confirm by reading back.
+            paperSet = [info.paperName isEqualToString:name];
+        }
+    }
+    if (!paperSet && sSettings.pdfPaperWidth > 0 && sSettings.pdfPaperHeight > 0) {
+        double w = sSettings.pdfPaperWidth, h = sSettings.pdfPaperHeight;
+        info.paperSize = NSMakeSize(w < h ? w : h, w < h ? h : w);   // portrait-normalized
+    }
+    // The orientation setter swaps the paper dimensions itself.
+    info.orientation = (sSettings.pdfOrientation == 1) ? NSPaperOrientationLandscape
+                                                       : NSPaperOrientationPortrait;
+    CGFloat m = pdfMarginPoints(sSettings.pdfMargins);
+    info.topMargin = m; info.bottomMargin = m; info.leftMargin = m; info.rightMargin = m;
+    info.dictionary[NSPrintScalingFactor] = @(sSettings.pdfScale / 100.0);
+    return info;
+}
+
+// Margins popup shown inside the native Page Setup panel.
+@interface _NMPMarginsAccessory : NSViewController <NSPrintPanelAccessorizing>
+@property (nonatomic, copy) NSString *preset;   // standard | narrow | wide | none
+@end
+
+@implementation _NMPMarginsAccessory {
+    NSPopUpButton *_popup;
+}
+static NSArray<NSString *> *nmpMarginKeys() {
+    return @[@"standard", @"narrow", @"wide", @"none"];
+}
+static NSArray<NSString *> *nmpMarginTitles() {
+    return @[@"Standard (0.5 in)", @"Narrow (0.25 in)", @"Wide (1 in)", @"None"];
+}
+- (void)loadView {
+    NSView *v = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 320, 36)];
+    NSTextField *label = [NSTextField labelWithString:@"PDF margins:"];
+    label.alignment = NSTextAlignmentRight;
+    label.frame = NSMakeRect(0, 9, 110, 18);
+    [v addSubview:label];
+
+    _popup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(116, 4, 190, 26) pullsDown:NO];
+    [_popup addItemsWithTitles:nmpMarginTitles()];
+    NSUInteger idx = [nmpMarginKeys() indexOfObject:(self.preset ?: @"standard")];
+    [_popup selectItemAtIndex:(idx == NSNotFound) ? 0 : (NSInteger)idx];
+    _popup.target = self;
+    _popup.action = @selector(_changed:);
+    [v addSubview:_popup];
+    self.view = v;
+}
+- (void)_changed:(id)sender {
+    (void)sender;
+    NSInteger i = _popup.indexOfSelectedItem;
+    if (i >= 0 && i < (NSInteger)nmpMarginKeys().count) self.preset = nmpMarginKeys()[(NSUInteger)i];
+}
+- (NSArray<NSDictionary<NSPrintPanelAccessorySummaryKey, NSString *> *> *)localizedSummaryItems {
+    NSUInteger idx = [nmpMarginKeys() indexOfObject:(self.preset ?: @"standard")];
+    NSString *desc = nmpMarginTitles()[(idx == NSNotFound) ? 0 : idx];
+    return @[@{ NSPrintPanelAccessorySummaryItemNameKey: @"PDF margins",
+                NSPrintPanelAccessorySummaryItemDescriptionKey: desc }];
+}
+@end
+
+// Menu: "PDF Page Setup…" — edit + persist the PDF page setup.
+static void pdfPageSetupCmd() {
+    @autoreleasepool {
+        NSPrintInfo *info = pdfPrintInfoFromSettings();
+        _NMPMarginsAccessory *acc = [[_NMPMarginsAccessory alloc] initWithNibName:nil bundle:nil];
+        acc.title  = @"Markdown Panel";   // accessory section title (else the app name)
+        acc.preset = [NSString stringWithUTF8String:sSettings.pdfMargins.c_str()];
+        NSPageLayout *layout = [NSPageLayout pageLayout];
+        [layout addAccessoryController:acc];
+        if ([layout runModalWithPrintInfo:info] != NSModalResponseOK) return;   // Cancel: keep as is
+
+        sSettings.pdfPaperName = info.paperName.UTF8String ?: "";
+        NSSize ps = info.paperSize;
+        sSettings.pdfPaperWidth  = ps.width < ps.height ? ps.width  : ps.height;
+        sSettings.pdfPaperHeight = ps.width < ps.height ? ps.height : ps.width;
+        sSettings.pdfOrientation = (info.orientation == NSPaperOrientationLandscape) ? 1 : 0;
+        NSNumber *sc = [info.dictionary[NSPrintScalingFactor] isKindOfClass:[NSNumber class]]
+                           ? info.dictionary[NSPrintScalingFactor] : nil;
+        int pct = sc ? (int)lround(sc.doubleValue * 100.0) : 100;
+        sSettings.pdfScale = (pct < 10) ? 10 : (pct > 400) ? 400 : pct;
+        sSettings.pdfMargins = acc.preset.length ? acc.preset.UTF8String : "standard";
+        saveSettings();
+        NSLog(@"[MarkdownPanel] PDF page setup: paper=%s %.0fx%.0f orientation=%s scale=%d%% margins=%s",
+              sSettings.pdfPaperName.c_str(), sSettings.pdfPaperWidth, sSettings.pdfPaperHeight,
+              sSettings.pdfOrientation ? "landscape" : "portrait", sSettings.pdfScale,
+              sSettings.pdfMargins.c_str());
+    }
+}
+
+// Write `webView`'s rendered content as a PAGINATED PDF to destURL via WebKit's
+// print path (reflows to the printable width + paginates down real pages,
+// instead of one long continuous page), using the persisted PDF page setup.
+// WKWebView requires the modal-for-window variant — the plain -runOperation
+// runs away (huge invalid file, never returns) — so it's async; we pump until
+// the delegate fires. Shared by the silent menu export and the toolbar
+// "Save as PDF". No host changes.
 static bool writePaginatedPdf(WKWebView *webView, NSWindow *hostWindow, NSURL *destURL) {
     if (!webView || !hostWindow) return false;
     @autoreleasepool {
-        NSPrintInfo *info = [[NSPrintInfo sharedPrintInfo] copy];
-        info.paperSize    = NSMakeSize(612.0, 792.0);   // US Letter, 8.5" × 11" @ 72pt/in
-        info.orientation  = NSPaperOrientationPortrait;
-        info.topMargin = 36; info.bottomMargin = 36; info.leftMargin = 36; info.rightMargin = 36;  // 0.5"
+        NSPrintInfo *info = pdfPrintInfoFromSettings();   // paper, orientation, margins, scale
         info.horizontalPagination = NSPrintingPaginationModeFit;        // fit to page width, don't clip
         info.verticalPagination   = NSPrintingPaginationModeAutomatic;  // paginate down across pages
         NSMutableDictionary *d = [info dictionary];
@@ -3514,12 +3762,13 @@ extern "C" NPP_EXPORT void setInfo(NppData data) {
     addSep();                                                             // 6
     addItem("Export to HTML",                       exportCurrentToHtmlCmd); // 7
     addItem("Export to PDF",                        exportCurrentToPdfCmd);  // 8
-    addItem("Export to DOCX",                       exportCurrentToDocxCmd); // 9
-    addItem("Copy Formatted Document",              copyFormattedDocumentCmd); // 10
-    addSep();                                                             // 11
-    addItem("Settings",                             showSettingsCmd);     // 12
-    addItem("Help",                                 showHelpCmd);         // 13
-    addItem("About",                                showAboutCmd);        // 14
+    addItem("PDF Page Setup…",                      pdfPageSetupCmd);        // 9
+    addItem("Export to DOCX",                       exportCurrentToDocxCmd); // 10
+    addItem("Copy Formatted Document",              copyFormattedDocumentCmd); // 11
+    addSep();                                                             // 12
+    addItem("Settings",                             showSettingsCmd);     // 13
+    addItem("Help",                                 showHelpCmd);         // 14
+    addItem("About",                                showAboutCmd);        // 15
 
     // Initial checkmarks for the toggles.
     funcItem[kCmdEditInPreview]._init2Check    = sSettings.editInPreview;
@@ -3558,6 +3807,9 @@ extern "C" NPP_EXPORT void beNotified(SCNotification *n) {
             if (sPanelVisible) {
                 sLastRenderedText.clear();
                 sCurrentFilePath.clear();
+                // Render cost / diagram flag describe the previous document.
+                sLastRenderMs = -1;
+                sLastRenderHadDiagrams = false;
 
                 // Remembered preview position for the newly active document?
                 // Prime the sync trackers with the CURRENT caret/viewport so
