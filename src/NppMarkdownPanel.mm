@@ -375,6 +375,7 @@ static NSString *commonAncestorDir(NSString *a, NSString *b) {
 static void buildTemplate() {
     @autoreleasepool {
         std::string markedJS = readFileToString(sResourcesDir + "/marked.min.js");
+        std::string perfJS = readFileToString(sResourcesDir + "/nmp-perf.js");
         std::string purifyJS = readFileToString(sResourcesDir + "/purify.min.js");
         std::string hljsJS = readFileToString(sResourcesDir + "/highlight.min.js");
         std::string hljsLightCSS = readFileToString(sResourcesDir + "/hljs-github.css");
@@ -497,6 +498,19 @@ body.nmp-outline-shown { margin-left: 8px; margin-right: 242px; }
 
         // JS libraries
         html += "<script>\n" + markedJS + "\n</script>\n";
+        // JSC/YARR perf fixes: several of marked's anchored rules take
+        // O(remaining-source) to FAIL under JavaScriptCore (fine in V8, so
+        // upstream never sees it), which made parsing quadratic in document
+        // length (6000 lines ≈ 8 s). nmp-perf.js wraps them in sticky clones
+        // and defines the cheap inlineKatex.start() replacement installed
+        // below. Must run right after marked, before any marked.use().
+        // Missing file ⇒ preview still works, at the old quadratic speed.
+        if (!perfJS.empty()) {
+            html += "<script>\n" + perfJS + "\n</script>\n";
+        } else {
+            NSLog(@"[MarkdownPanel] WARNING: nmp-perf.js not found in %s — "
+                  @"large documents will render slowly", sResourcesDir.c_str());
+        }
         if (!purifyJS.empty()) {
             html += "<script>\n" + purifyJS + "\n</script>\n";
         } else {
@@ -517,7 +531,12 @@ body.nmp-outline-shown { margin-left: 8px; margin-right: 242px; }
         if (!katexJS.empty() && !markedKatexJS.empty()) {
             html += "<script>\n" + katexJS + "\n</script>\n";
             html += "<script>\n" + markedKatexJS + "\n</script>\n";
-            html += "<script>try{marked.use(markedKatex({throwOnError:false}));}"
+            // __nmpFixKatexStart (nmp-perf.js) swaps the extension's start()
+            // hint for an O(1)-per-'$' scan before registration; the
+            // tokenizer — the actual decider — is untouched.
+            html += "<script>try{var __mk=markedKatex({throwOnError:false});"
+                    "if(window.__nmpFixKatexStart)window.__nmpFixKatexStart(__mk);"
+                    "marked.use(__mk);}"
                     "catch(e){console.error('[katex]',e);}</script>\n";
         }
         if (!markedFootnoteJS.empty()) {
