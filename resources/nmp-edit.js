@@ -13,12 +13,14 @@
  * KaTeX, footnotes, alerts, task write-back, mermaid/squared diagrams):
  *  - No per-block marker elements: top-level lexer tokens are matched against
  *    #content's top-level children by order + tag shape. If the document
- *    contains anything we cannot match confidently (top-level raw-HTML
- *    blocks, unexpected tags), editing is disabled for that render instead of
- *    risking a wrong-position edit.
- *  - KaTeX formulas, footnote refs/section, alert title rows, diagrams and
- *    the frontmatter block are non-editable islands: they contribute no
- *    mapped characters and their DOM subtrees are excluded from the map.
+ *    contains anything we cannot match confidently (unexpected tags),
+ *    editing is disabled for that render instead of risking a
+ *    wrong-position edit.
+ *  - KaTeX formulas, footnote refs/section, alert title rows, diagrams,
+ *    the frontmatter block and raw-HTML blocks (wrapped in .nmp-raw-html by
+ *    a renderer override while editing is on) are non-editable islands: they
+ *    contribute no mapped characters and their DOM subtrees are excluded
+ *    from the map.
  *  - Whitespace alignment rule: a shown space/newline/tab only matches the
  *    map's *current* character (never via lookahead) — renderer-inserted
  *    spaces (e.g. after task checkboxes) would otherwise shift the map.
@@ -68,6 +70,28 @@
     ? window.webkit.messageHandlers.nppmd : null;
   const tell = (msg) => { const b = bridge(); if (b) b.postMessage(msg); };
 
+  // Top-level raw-HTML blocks used to disable editing for the whole document
+  // (no way to match their sanitized DOM back to the token). Instead, render
+  // each block-level html token inside an identifiable wrapper so buildView()
+  // can consume it as an opaque non-editable island and keep the REST of the
+  // document editable. Only when the feature is on (window._nmpEditable is
+  // set per render, before renderMarkdown runs) — with it off, rendering
+  // stays byte-identical to the plain pipeline, including the exporters.
+  // Inline html tokens (token.block falsy) always fall through to marked's
+  // default renderer. Registered last, so it wins the renderer chain.
+  if (window.marked && marked.use) {
+    marked.use({
+      renderer: {
+        html(token) {
+          if (token.block && window._nmpEditable) {
+            return '<div class="nmp-raw-html">' + token.text + '</div>';
+          }
+          return false; // marked's default renderer
+        },
+      },
+    });
+  }
+
   // ---------------------------------------------------------------- helpers
 
   // "\r\n" and "\r" become "\n" (as marked does); toRaw[i] is the offset in
@@ -95,6 +119,7 @@
     const c = el.classList;
     return c.contains('katex') || c.contains('katex-display') || c.contains('katex-mathml') ||
       c.contains('frontmatter') || c.contains('footnotes') || c.contains('md-alert-title') ||
+      c.contains('nmp-raw-html') ||
       c.contains('mermaid') || c.contains('squared-diagram') || c.contains('squared-pending') ||
       el.tagName === 'INPUT' ||
       (el.tagName === 'SUP' && el.querySelector('a[data-footnote-ref]'));
@@ -303,7 +328,23 @@
     const blocks = [];
     for (let i = 0; i < entries.length; i++) {
       const { token, start } = entries[i];
-      if (token.type === 'html') { app.mapReason = 'raw HTML block'; return; }
+      if (token.type === 'html') {
+        // Rendered inside a .nmp-raw-html wrapper (renderer override above):
+        // consume that element as an opaque non-editable island. The token
+        // contributes no editable characters (NO_TEXT_TOKENS), so the rest
+        // of the document keeps a valid map. A content-bearing html token
+        // with no wrapper would desync the element walk — disable, as before.
+        const islandEl = elements[e];
+        if (islandEl && islandEl.classList.contains('nmp-raw-html')) {
+          e++;
+          islandEl.setAttribute('contenteditable', 'false');
+        } else if (token.text && token.text.trim()) {
+          app.mapReason = 'raw HTML block (unwrapped)';
+          return;
+        }
+        blocks.push(makeBlock(token, start, norm, null));
+        continue;
+      }
       if (!producesElement(token.type)) {
         blocks.push(makeBlock(token, start, norm, null));
         continue;
